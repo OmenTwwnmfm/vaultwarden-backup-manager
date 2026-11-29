@@ -32,7 +32,7 @@
 
 ## 主菜单预览
 
-![Vaultwarden Backup Manager v1.6.5 主菜单截图](docs/images/vbm-main-menu.png)
+![Vaultwarden Backup Manager v1.6.6 主菜单截图](docs/images/vbm-main-menu.png)
 
 ## 先跑起来（3 分钟）
 
