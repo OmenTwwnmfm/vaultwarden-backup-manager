@@ -35,6 +35,21 @@ def make_pair(directory, name=NAME, content=PAYLOAD):
     return archive
 
 
+def make_signing_fixture(directory):
+    directory.mkdir(mode=0o700)
+    key = directory / "backup"
+    subprocess.run(
+        ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "vbm-backup", "-f", str(key)],
+        check=True,
+    )
+    key.chmod(0o600)
+    public_key = key.with_suffix(".pub")
+    public_key.chmod(0o644)
+    (directory / "allowed_signers").write_text(
+        "vbm-backup " + public_key.read_text(encoding="ascii"), encoding="ascii"
+    )
+
+
 class DAVHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -333,17 +348,10 @@ class StorageTests(unittest.TestCase):
         untrusted = self.directory / "second-signer"
         public_keys = []
         for directory in (trust, untrusted):
-            directory.mkdir(mode=0o700)
+            make_signing_fixture(directory)
             key = directory / "backup"
-            subprocess.run(
-                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
-                check=True,
-            )
             public_key = key.with_suffix(".pub").read_text(encoding="ascii").strip()
             public_keys.append(public_key)
-            (directory / "allowed_signers").write_bytes(
-                f"vbm-backup {public_key}".encode("ascii")
-            )
         with patch.object(storage, "trusted_file", side_effect=lambda path, **kwargs: path.is_file()):
             with self.assertRaises(storage.MissingSignature):
                 storage.verify_signature(self.archive, trust)
@@ -372,8 +380,8 @@ class StorageTests(unittest.TestCase):
     def test_candidate_signer_is_one_shot_and_never_changes_local_trust(self):
         old_signing = self.directory / "old-signing"
         local_signing = self.directory / "local-signing"
-        storage.initialize_signing(old_signing)
-        storage.initialize_signing(local_signing)
+        make_signing_fixture(old_signing)
+        make_signing_fixture(local_signing)
         old_public_key = (old_signing / "backup.pub").read_text(encoding="ascii").strip()
         local_public_key = (local_signing / "backup.pub").read_text(encoding="ascii").strip()
         trust_files = ("backup", "backup.pub", "allowed_signers")
