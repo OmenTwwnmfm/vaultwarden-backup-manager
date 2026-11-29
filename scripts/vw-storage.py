@@ -41,6 +41,14 @@ class MissingSignature(ValueError):
     pass
 
 
+class SignerTrustRequired(ValueError):
+    pass
+
+
+class WizardConfigRecoveryRequired(ValueError):
+    pass
+
+
 def regular_file(path):
     return path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1
 
@@ -256,24 +264,104 @@ def sign_backup(path, directory):
     verify_signature(path, directory)
 
 
-def verify_signature(path, directory):
+def signed_payload(path):
+    path = Path(path)
     checksum = Path(str(path) + ".sha256")
     signature = Path(str(checksum) + ".sig")
     if not os.path.lexists(signature):
         raise MissingSignature("备份没有签名")
-    signers = Path(directory) / "allowed_signers"
-    if not trusted_file(signers) or not regular_file(signature) or signature.stat().st_size > 4096:
-        raise ValueError("签名或可信签名者文件缺失或无效")
+    if not regular_file(path):
+        raise ValueError("签名文件对应的备份必须是独立的普通文件")
     if not regular_file(checksum) or checksum.stat().st_size > 4096:
         raise ValueError("签名对应的 SHA256 文件无效")
+    if not regular_file(signature) or signature.stat().st_size > 4096:
+        raise ValueError("签名文件无效")
     checksum_bytes = checksum.read_bytes()
     expected = checksum_value(checksum_bytes, path.name)
+    if file_digest(path) != expected:
+        raise ValueError("备份 SHA256 不匹配")
+    return checksum_bytes, signature
+
+
+def check_payload_signature(checksum_bytes, signature, signers=None):
+    operation = (
+        ["verify", "-f", str(signers), "-I", "vbm-backup"]
+        if signers is not None else ["check-novalidate"]
+    )
     result = subprocess.run(
-        ["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "vbm-backup", "-n", "vbm-backup", "-s", str(signature)],
+        ["ssh-keygen", "-Y", *operation, "-n", "vbm-backup", "-s", str(signature)],
         input=checksum_bytes, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10,
     )
-    if result.returncode != 0 or not regular_file(path) or file_digest(path) != expected:
-        raise ValueError("备份签名或内容验证失败")
+    return result.returncode == 0
+
+
+def verify_signature(path, directory):
+    signers = Path(directory) / "allowed_signers"
+    checksum_bytes, signature = signed_payload(path)
+    if os.path.lexists(signers):
+        if not trusted_file(signers) or signers.stat().st_size > 1024 * 1024:
+            raise ValueError("allowed_signers 权限不安全或文件过大")
+        if check_payload_signature(checksum_bytes, signature, signers):
+            return
+    if not check_payload_signature(checksum_bytes, signature):
+        raise ValueError("备份签名无效，与配套 SHA256 文件不匹配或签名已损坏")
+    raise SignerTrustRequired("当前 allowed_signers 未信任此备份签名者；请为本次操作提供可信签名公钥")
+
+
+def parse_signer_entry(value):
+    if not isinstance(value, str) or len(value) > 8192 or any(ord(character) < 32 or ord(character) == 127 for character in value):
+        raise ValueError("公钥行格式无效、过长或含控制字符")
+    fields = value.strip().split()
+    if fields and fields[0] == "vbm-backup":
+        if len(fields) < 3:
+            raise ValueError("allowed_signers 行缺少公钥")
+        key_type, key_blob = fields[1:3]
+    else:
+        if len(fields) < 2:
+            raise ValueError("请输入 OpenSSH 公钥或 vbm-backup allowed_signers 行")
+        key_type, key_blob = fields[:2]
+    if not key_type.startswith(("ssh-", "ecdsa-", "sk-")):
+        raise ValueError("只接受 OpenSSH 公钥格式")
+    with tempfile.TemporaryDirectory(prefix="vbm-signer-key-") as temporary:
+        public_key = Path(temporary) / "candidate.pub"
+        public_key.write_text(f"{key_type} {key_blob}\n", encoding="ascii")
+        try:
+            output = subprocess.check_output(
+                ["ssh-keygen", "-lf", str(public_key), "-E", "sha256"],
+                stderr=subprocess.DEVNULL, timeout=10, text=True,
+            )
+        except (subprocess.CalledProcessError, UnicodeError) as error:
+            raise ValueError("OpenSSH 公钥无效") from error
+    fingerprint_fields = output.split()
+    if len(fingerprint_fields) < 2 or not fingerprint_fields[1].startswith("SHA256:"):
+        raise ValueError("无法计算 OpenSSH 公钥指纹")
+    return f"vbm-backup {key_type} {key_blob}", fingerprint_fields[1]
+
+
+def verify_signature_candidate(path, signer_entry):
+    canonical, fingerprint = parse_signer_entry(signer_entry)
+    checksum_bytes, signature = signed_payload(path)
+    with tempfile.TemporaryDirectory(prefix="vbm-candidate-signers-") as temporary:
+        signers = Path(temporary) / "allowed_signers"
+        signers.write_text(canonical + "\n", encoding="ascii")
+        valid = check_payload_signature(checksum_bytes, signature, signers)
+    if not valid:
+        raise ValueError("候选公钥不能验证所选备份的签名；请核实签名及公钥来源")
+    return fingerprint
+
+
+def read_signer_entry():
+    raw = sys.stdin.buffer.read(8194)
+    if len(raw) > 8192:
+        raise ValueError("公钥行超过 8192 字节")
+    try:
+        value = raw.decode("ascii")
+    except UnicodeDecodeError as error:
+        raise ValueError("OpenSSH 公钥必须是 ASCII 文本") from error
+    value = value.removesuffix("\n")
+    if "\n" in value or "\r" in value:
+        raise ValueError("每次只能输入一行 OpenSSH 公钥")
+    return value
 
 
 def parse_webdav_xml(content):
@@ -681,6 +769,86 @@ def configure_webdav(path):
         Path(temporary).unlink(missing_ok=True)
 
 
+def commit_wizard_config(staged_config, config_path, staged_webdav, webdav_path):
+    def identity(path):
+        try:
+            details = path.lstat()
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(details.st_mode) or details.st_nlink != 1:
+            raise ValueError("向导配置路径必须是普通文件，不能是链接")
+        return details.st_dev, details.st_ino, details.st_mtime_ns, details.st_size
+
+    def sync_directory(directory):
+        descriptor = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+
+    entries = []
+    pairs = ((Path(staged_config), Path(config_path)), (Path(staged_webdav), Path(webdav_path)))
+    if pairs[0][1].resolve() == pairs[1][1].resolve():
+        raise ValueError("备份配置与 WebDAV 凭据必须使用不同文件")
+    for source, target in pairs:
+        for directory in (source.parent, target.parent):
+            details = directory.stat()
+            if directory.is_symlink() or (os.name == "posix" and (
+                details.st_uid != os.geteuid() or stat.S_IMODE(details.st_mode) & 0o022
+            )):
+                raise ValueError("向导配置必须位于当前用户拥有的安全目录")
+        if os.name == "posix" and stat.S_IMODE(source.parent.stat().st_mode) != 0o700:
+            raise ValueError("向导暂存目录权限必须为 700")
+        if source.parent.parent.resolve() != target.parent.resolve() or source.parent == target.parent:
+            raise ValueError("向导暂存目录必须位于目标配置目录内")
+        source_identity = identity(source)
+        if source_identity is None:
+            raise ValueError("向导暂存配置不存在")
+        if os.name == "posix" and (source.stat().st_uid != os.geteuid() or stat.S_IMODE(source.stat().st_mode) != 0o600):
+            raise ValueError("向导暂存配置权限必须为 600")
+        original_identity = identity(target)
+        backup = source.parent / "previous-config"
+        if original_identity is not None:
+            details = target.stat()
+            if os.name == "posix" and (details.st_uid != os.geteuid() or stat.S_IMODE(details.st_mode) != 0o600):
+                raise ValueError("已有向导配置权限必须为 600")
+            with target.open("rb") as original, backup.open("xb") as saved:
+                os.chmod(backup, 0o600)
+                shutil.copyfileobj(original, saved)
+                saved.flush()
+                os.fsync(saved.fileno())
+            if identity(target) != original_identity:
+                raise ValueError("配置在提交前被其他程序更改，已停止")
+        entries.append((source, target, backup, source_identity, original_identity))
+    attempted = []
+    try:
+        for source, target, backup, source_identity, original_identity in entries:
+            if identity(target) != original_identity or identity(source) != source_identity:
+                raise ValueError("配置在提交前被其他程序更改，已停止")
+            attempted.append((target, backup, source_identity, original_identity))
+            os.replace(source, target)
+            sync_directory(target.parent)
+    except BaseException as error:
+        recovery_failed = False
+        for target, backup, source_identity, original_identity in reversed(attempted):
+            try:
+                current_identity = identity(target)
+                if current_identity == original_identity:
+                    continue
+                if current_identity != source_identity:
+                    raise ValueError("配置在回滚前被其他程序更改")
+                if original_identity is None:
+                    target.unlink()
+                else:
+                    os.replace(backup, target)
+                sync_directory(target.parent)
+            except (OSError, ValueError):
+                recovery_failed = True
+        if recovery_failed:
+            raise WizardConfigRecoveryRequired("配置提交未完成，且检测到恢复冲突；已保留暂存目录供人工检查") from error
+        raise ValueError("配置提交失败，原备份配置和 WebDAV 凭据已保留") from error
+
+
 def main():
     sys.stdout.reconfigure(newline="\n")
     parser = argparse.ArgumentParser()
@@ -713,11 +881,16 @@ def main():
     commands.add_parser("check-signing").add_argument("--deploy-key")
     commands.add_parser("sign").add_argument("path", type=Path)
     commands.add_parser("verify-signature").add_argument("path", type=Path)
+    commands.add_parser("verify-signature-candidate").add_argument("path", type=Path)
     verify = commands.add_parser("verify")
     verify.add_argument("archive")
     member_verify = commands.add_parser("verify-member")
     member_verify.add_argument("member")
     commands.add_parser("configure")
+    wizard_commit = commands.add_parser("commit-wizard-config")
+    wizard_commit.add_argument("staged_config", type=Path)
+    wizard_commit.add_argument("config_path", type=Path)
+    wizard_commit.add_argument("staged_webdav", type=Path)
     commands.add_parser("location")
     commands.add_parser("list").add_argument("--manifests", action="store_true")
     upload = commands.add_parser("upload")
@@ -773,10 +946,15 @@ def main():
         sign_backup(args.path, args.signing_dir)
     elif args.command == "verify-signature":
         verify_signature(args.path, args.signing_dir)
+    elif args.command == "verify-signature-candidate":
+        print(verify_signature_candidate(args.path, read_signer_entry()))
     elif args.command == "verify":
         verify_local(Path(args.archive))
     elif args.command == "verify-member":
         verify_member(Path(args.member))
+    elif args.command == "commit-wizard-config":
+        commit_wizard_config(args.staged_config, args.config_path, args.staged_webdav, args.config)
+        print("备份配置与 WebDAV 凭据已一起保存")
     elif args.command == "configure":
         configure_webdav(args.config)
         print("WebDAV 目录读取测试通过，配置已保存")
@@ -807,6 +985,12 @@ if __name__ == "__main__":
     except MissingSignature as error:
         print(f"[警告] {error}", file=sys.stderr)
         sys.exit(3)
+    except SignerTrustRequired as error:
+        print(f"[警告] {error}", file=sys.stderr)
+        sys.exit(4)
+    except WizardConfigRecoveryRequired as error:
+        print(f"[错误] {error}", file=sys.stderr)
+        sys.exit(5)
     except (OSError, ValueError, KeyError, TypeError, ET.ParseError, http.client.HTTPException, subprocess.SubprocessError) as error:
         if isinstance(error, ValueError):
             detail = str(error)

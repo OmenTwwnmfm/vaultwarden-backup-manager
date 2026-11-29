@@ -22,12 +22,16 @@ updated_commit=$(git -C "$TMP/repo" rev-parse HEAD)
 info() { printf '%s\n' "$*"; }
 ok() { printf '%s\n' "$*"; }
 warn() { printf '%s\n' "$*" >&2; }
+err() { printf '%s\n' "$*" >&2; }
 install_helper_scripts() { printf '%s\n' 'Synced helpers'; }
 
 export VBM_PROJECT_ROOT="$TMP/client" UPDATE_CHANNEL=stable
 VERSION=1.5.0
 (check_for_project_updates) <<< no > "$TMP/declined"
 [[ "$(git -C "$TMP/client" rev-parse HEAD)" == "$initial_commit" ]]
+(check_for_project_updates) <<< $'mistyped\nno' > "$TMP/retried" 2>&1
+[[ "$(git -C "$TMP/client" rev-parse HEAD)" == "$initial_commit" ]]
+grep -Fq '当前步骤保留' "$TMP/retried"
 (check_for_project_updates) <<< yes > "$TMP/updated"
 [[ "$(git -C "$TMP/client" rev-parse HEAD)" == "$updated_commit" ]]
 [[ -z "$(git -C "$TMP/client" tag --list)" ]]

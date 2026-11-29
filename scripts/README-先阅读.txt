@@ -1,4 +1,4 @@
-Vaultwarden Backup Manager v1.6.5
+Vaultwarden Backup Manager v1.6.6
 =======================================
 
 适用环境
@@ -55,6 +55,7 @@ Vaultwarden Backup Manager v1.6.5
   [21] 配置备份策略
   [22] 同步已安装后台脚本
   [23] 检查 / 更新项目源码并同步后台脚本
+  [24] 卸载备份管理器（按类别选择保留或删除）
 
 [00] 退出
 

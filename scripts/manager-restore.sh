@@ -18,10 +18,22 @@ choose_backup_name() {
   for index in "${!names[@]}"; do
     printf '  %d) %s\n' "$((index + 1))" "${names[$index]}"
   done
-  choice=$(read_default "$prompt" "0")
-  [[ "$choice" == 0 ]] && return 2
-  [[ "$choice" =~ ^[1-9][0-9]{0,5}$ ]] && ((choice <= ${#names[@]})) || { err "编号无效。"; return 1; }
+  read_validated choice "$prompt" "0" input_decimal_range "编号无效，请选择列表中的编号。" 1 "${#names[@]}" || return 2
   SELECTED_NAME="${names[$((choice - 1))]}"
+}
+
+read_matching_age_identity() {
+  local identity_destination="$1" identity_prompt="$2" identity_default="$3" identity_candidate identity_public
+  while true; do
+    read_validated identity_candidate "$identity_prompt" "$identity_default" input_readable_file "找不到可读取的 age 私钥文件，请重新输入路径。" || return 2
+    if ! identity_public=$(age-keygen -y "$identity_candidate"); then
+      err "无法读取 age 私钥，请重新输入文件路径。"
+      continue
+    fi
+    [[ "$identity_public" == age1* ]] || { err "age 私钥无效，请重新输入。"; continue; }
+    printf -v "$identity_destination" '%s' "$identity_candidate"
+    return 0
+  done
 }
 
 select_source_archive() {
@@ -33,7 +45,7 @@ select_source_archive() {
   fi
   case "$source" in
     choose)
-      source=$(read_default "备份来源（1 GitHub / 2 本地目录 / 3 WebDAV）" "1")
+      read_choice source "备份来源（1 GitHub / 2 本地目录 / 3 WebDAV）" "1" 1 2 3 || return 2
       case "$source" in
         1) source=github ;;
         2) source=local ;;
@@ -46,9 +58,12 @@ select_source_archive() {
     github)
       [[ -n "$GITHUB_REPO" ]] || { err "请先配置 GitHub 仓库。"; return 1; }
       vw_require_free_space "$temp_root" "$((MIN_FREE_MB * 1024 * 1024))" "恢复下载临时目录" || return 1
-      key=$(read_default "GitHub SSH 私钥路径" "$GITHUB_SSH_KEY")
-      [[ -f "$key" ]] || { err "SSH 私钥不存在：$key"; return 1; }
-      clone_for_restore "$GITHUB_REPO" "$GITHUB_BRANCH" "$repo_tmp" "$key" || { err "克隆 GitHub 备份仓库失败。"; return 1; }
+      key="$GITHUB_SSH_KEY"
+      while true; do
+        read_validated key "GitHub SSH 私钥路径" "$key" input_readable_file "SSH 私钥文件不存在或不可读，请重新输入。" || return 2
+        clone_for_restore "$GITHUB_REPO" "$GITHUB_BRANCH" "$repo_tmp" "$key" && break
+        err "克隆 GitHub 备份仓库失败。请检查 SSH 私钥和网络后重试，或输入 0 返回。"
+      done
       python3 "$STORAGE_TOOL" local-list "$repo_tmp" "$list_option" > "$listing" || return 1
       choose_backup_name "$listing" || return $?
       SELECTED_ARCHIVE="$repo_tmp/$SELECTED_NAME"
@@ -85,7 +100,7 @@ select_source_archive() {
 
 local_backup_actions() {
   local action
-  action=$(read_default "本地备份操作（1 验证 / 2 恢复 / 0 返回）" "0")
+  read_choice action "本地备份操作（1 验证 / 2 恢复 / 0 返回）" "0" 1 2 || return 0
   case "$action" in
     1) verify_github_backup local-fixed ;;
     2) restore_from_github local-fixed ;;
@@ -165,7 +180,7 @@ restore_from_github() (
   require_docker || return 1
   load_config || return 1
   [[ -x "$RESTORE_SCRIPT" ]] || { err "恢复准备脚本尚未安装，请先运行菜单 1。"; return 1; }
-  local identity archive container_state data_dir rollback_archive timestamp identity_pub start_choice
+  local identity archive container_state data_dir rollback_archive timestamp start_choice
   mkdir -p /run/lock
   exec 8>"/run/lock/vaultwarden-backup.lock"
   if ! flock -n 8; then
@@ -189,15 +204,8 @@ restore_from_github() (
 
   echo
   echo "========== 第 2 步：选择原 age 私钥 =========="
-  identity=$(read_default "原 age 私钥文件路径（不是 age 公钥）" "${AGE_IDENTITY_DEFAULT:-/root/vw-age-identity.txt}")
-  if [[ ! -f "$identity" ]]; then err "找不到 age 私钥：$identity。请从离线介质安全复制到服务器后重试。"; rm -rf -- "$temp_root"; return 1; fi
+  read_matching_age_identity identity "原 age 私钥文件路径（不是 age 公钥）" "${AGE_IDENTITY_DEFAULT:-/root/vw-age-identity.txt}" || return 0
   chmod 600 "$identity" 2>/dev/null || true
-  identity_pub=$(age-keygen -y "$identity") || { err "无法读取 age 私钥。"; rm -rf -- "$temp_root"; return 1; }
-  if [[ "$identity_pub" != "$AGE_RECIPIENT" ]]; then
-    err "所选私钥对应的公钥与当前配置 AGE_RECIPIENT 不一致。请使用生成这些备份时的原始私钥。"
-    rm -rf -- "$temp_root"
-    return 1
-  fi
 
   echo
   echo "========== 第 3 步：校验、解密并暂存 =========="
@@ -205,22 +213,29 @@ restore_from_github() (
   staging="$temp_root/staging"
   if [[ -e "$staging" ]]; then err "暂存目录已存在：$staging"; rm -rf -- "$temp_root"; return 1; fi
   vw_perf_stage_begin "restore_decrypt_validate"
-  accept_backup_signature "$archive" || selection_rc=$?
-  if (( selection_rc == 2 )); then return 0; elif (( selection_rc != 0 )); then return 1; fi
-  if ! VW_ALLOW_UNSIGNED="$ALLOW_UNSIGNED" VW_MIN_FREE_MB="${MIN_FREE_MB:-512}" VW_STORAGE_TOOL="$STORAGE_TOOL" bash "$RESTORE_SCRIPT" "$archive" "$identity" "$staging"; then
-    err "校验或解密失败。原 Vaultwarden 数据尚未修改。"
-    rm -rf -- "$staging" "$temp_root"
+  accept_backup_signature "$archive" || {
+    [[ "$?" == 2 ]] && return 0
     return 1
-  fi
+  }
+  while ! VW_ALLOW_UNSIGNED="$ALLOW_UNSIGNED" VW_TRUSTED_SIGNER="${VW_TRUSTED_SIGNER:-}" VW_MIN_FREE_MB="${MIN_FREE_MB:-512}" VW_STORAGE_TOOL="$STORAGE_TOOL" bash "$RESTORE_SCRIPT" "$archive" "$identity" "$staging"; do
+    err "校验或解密失败，原数据尚未修改。请重输此备份对应的私钥，或输入 0 返回。"
+    [[ ! -e "$staging" ]] || find "$staging" -xdev -depth -delete || return 1
+    read_matching_age_identity identity "此备份对应的 age 私钥文件路径" "$identity" || return 0
+  done
   ok "已解密并暂存到：$staging/data"
   vw_perf_stage_end success
 
   echo
   echo "========== 第 4 步：检查恢复目标 =========="
-  if ! list_vaultwarden_containers; then rm -rf -- "$staging" "$temp_root"; return 1; fi
+  while :; do
+    selection_rc=0
+    list_vaultwarden_containers || selection_rc=$?
+    if (( selection_rc == 2 )); then return 0; elif (( selection_rc != 0 )); then return 1; fi
+    container="$DETECTED_CONTAINER"
+    inspect_data_mount "$container" && break
+    err "所选容器的数据挂载无效，请重新选择，或输入 0 返回。"
+  done
   vw_perf_stage_begin "restore_target_preflight"
-  container="$DETECTED_CONTAINER"
-  if ! inspect_data_mount "$container"; then rm -rf -- "$staging" "$temp_root"; return 1; fi
   data_dir="$DETECTED_DATA_DIR"
   if ! container_state=$(docker inspect -f '{{.State.Status}}' "$container"); then
     err "无法读取容器状态。"
@@ -249,6 +264,11 @@ restore_from_github() (
     rm -rf -- "$staging" "$temp_root"
     return 1
   }
+  if ! python3 "$STORAGE_TOOL" check-signing --deploy-key "$GITHUB_SSH_KEY"; then
+    err "本机新的备份签名密钥未就绪。请先用菜单 [03] 初始化本机签名密钥，再恢复；旧签名私钥无需复制。"
+    rm -rf -- "$staging" "$temp_root"
+    return 1
+  fi
   rollback_archive="$BACKUP_DIR/pre-restore-${timestamp}.tar.gz.age"
   if [[ -e "$rollback_archive" ]]; then err "恢复前快照文件已存在：$rollback_archive"; return 1; fi
   vw_perf_stage_end success
@@ -256,7 +276,14 @@ restore_from_github() (
   echo
   printf '选中的备份：%s\n目标容器：%s\n当前容器状态：%s\n将恢复到的数据目录：%s\n当前数据加密留存到：%s\n' \
     "$(basename "$archive")" "$container" "$container_state" "$data_dir" "$rollback_archive"
-  warn "恢复会替换 /data 目录内的全部内容。为兼容 Docker 命名卷，不会移动挂载点本身；脚本会先用 age 公钥把当前数据加密保存到本地回滚文件。"
+  warn "恢复会替换 /data 目录内的全部内容。为兼容 Docker 命名卷，不会移动挂载点本身；脚本会先用 age 公钥加密当前数据，并用本机新的签名密钥签署回滚快照。"
+  local rollback_recipient
+  rollback_recipient=$(age-keygen -y "$identity") || return 1
+  local -a rollback_recipients=(-r "$AGE_RECIPIENT")
+  if [[ "$rollback_recipient" != "$AGE_RECIPIENT" ]]; then
+    rollback_recipients+=(-r "$rollback_recipient")
+    warn "本次使用的原 age 私钥与当前配置不同。两把 age 私钥都能解密恢复前快照；若不应授予原私钥该权限，请输入 0 取消。"
+  fi
   if ! confirm_yes_upper "请再次核对容器和路径。确认将所选备份恢复到该 Vaultwarden 实例？"; then
     warn "已取消。暂存解密数据将被清理，原数据保持不变。"
     return 0
@@ -291,7 +318,7 @@ restore_from_github() (
   # Create an encrypted pre-restore snapshot before changing anything. The original
   # age identity supplied above can decrypt it if the restore must be rolled back.
   echo "正在加密保存当前 /data，以便恢复失败时回滚..."
-  if ! tar --numeric-owner -czpf - -C "$data_dir" . | age -r "$AGE_RECIPIENT" -o "$rollback_archive"; then
+  if ! tar --numeric-owner -czpf - -C "$data_dir" . | age "${rollback_recipients[@]}" -o "$rollback_archive"; then
     err "创建恢复前加密快照失败，当前数据目录尚未修改。"
     rm -f -- "$rollback_archive"
     if ((was_running == 1)); then
@@ -308,9 +335,7 @@ restore_from_github() (
     return 1
   fi
   (cd "$BACKUP_DIR" && sha256sum "$(basename "$rollback_archive")" > "$(basename "$rollback_archive").sha256")
-  if [[ -e "$BACKUP_SIGNING_DIR/backup" ]]; then
-    python3 "$STORAGE_TOOL" sign "$rollback_archive" || { err "回滚快照签名失败，生产数据尚未替换。"; return 1; }
-  fi
+  python3 "$STORAGE_TOOL" sign "$rollback_archive" || { err "回滚快照签名失败，生产数据尚未替换。"; return 1; }
   if ! (cd "$BACKUP_DIR" && sha256sum -c "$(basename "$rollback_archive").sha256") || ! age -d -i "$identity" "$rollback_archive" | tar -tzf - >/dev/null; then
     err "恢复前回滚快照校验失败，生产数据尚未替换。"
     rm -f -- "$rollback_archive" "$rollback_archive.sha256" "$rollback_archive.sha256.sig"
@@ -375,7 +400,7 @@ restore_from_github() (
   ok "数据恢复文件已复制完成。原数据的加密回滚快照保留在：$rollback_archive"
   start_choice="yes"
   if ((was_running == 0)); then
-    start_choice=$(read_default "原容器此前已停止。是否现在启动恢复后的 Vaultwarden？输入 yes 启动，no 保持停止" "yes")
+    read_choice start_choice "原容器此前已停止。是否现在启动恢复后的 Vaultwarden？yes 启动，no 保持停止" "yes" yes no || start_choice=no
   else
     start_choice="yes"
   fi
@@ -490,7 +515,7 @@ cleanup_verify() {
 
 verify_github_backup() (
   local source="${1:-choose}"
-  local temp_root="" staging_root="" identity="" identity_pub="" archive="" staging="" sqlite_result=""
+  local temp_root="" staging_root="" identity="" archive="" staging="" sqlite_result="" selection_rc=0
   trap 'cleanup_verify "${temp_root:-}" "${staging_root:-}" "${staging:-}"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -503,7 +528,8 @@ verify_github_backup() (
   flock -n 8 || { err "另一个备份、恢复或清理操作正在运行。"; return 1; }
   temp_root=$(mktemp -d "/var/tmp/vw-${source}-verify.XXXXXX")
   chmod 700 "$temp_root"
-  select_source_archive "$source" "$temp_root" || return 1
+  select_source_archive "$source" "$temp_root" || selection_rc=$?
+  if (( selection_rc == 2 )); then return 0; elif (( selection_rc != 0 )); then return 1; fi
   archive="$SELECTED_ARCHIVE"
   [[ -s "$archive" && -s "$archive.sha256" ]] || { err "备份文件或 SHA256 文件不存在/为空。"; return 1; }
   echo
@@ -511,10 +537,7 @@ verify_github_backup() (
   python3 "$STORAGE_TOOL" verify "$archive" || return 1
   echo
   echo "第 2 项：验证 age 私钥"
-  identity=$(read_default "原 age 私钥文件路径（必须与此备份匹配）" "${AGE_IDENTITY_DEFAULT:-/root/vw-age-identity.txt}")
-  [[ -f "$identity" ]] || { err "找不到 age 私钥：$identity"; return 1; }
-  identity_pub=$(age-keygen -y "$identity") || { err "无法读取 age 私钥。"; return 1; }
-  [[ "$identity_pub" == "$AGE_RECIPIENT" ]] || { err "该私钥对应的公钥与当前配置不匹配。"; return 1; }
+  read_matching_age_identity identity "原 age 私钥文件路径（必须与此备份匹配）" "${AGE_IDENTITY_DEFAULT:-/root/vw-age-identity.txt}" || return 0
   echo
   echo "第 3 项：实际解密、读取归档目录"
   staging_root=$(vw_require_tmpfs_dir "vw-${source}-verify") || {
@@ -522,8 +545,15 @@ verify_github_backup() (
     return 1
   }
   staging="$staging_root/staging"
-  accept_backup_signature "$archive" || return 1
-  VW_ALLOW_UNSIGNED="$ALLOW_UNSIGNED" VW_MIN_FREE_MB="${MIN_FREE_MB:-512}" VW_STORAGE_TOOL="$STORAGE_TOOL" bash "$RESTORE_SCRIPT" "$archive" "$identity" "$staging" || { err "解密或归档检查失败。"; return 1; }
+  accept_backup_signature "$archive" || {
+    [[ "$?" == 2 ]] && return 0
+    return 1
+  }
+  while ! VW_ALLOW_UNSIGNED="$ALLOW_UNSIGNED" VW_TRUSTED_SIGNER="${VW_TRUSTED_SIGNER:-}" VW_MIN_FREE_MB="${MIN_FREE_MB:-512}" VW_STORAGE_TOOL="$STORAGE_TOOL" bash "$RESTORE_SCRIPT" "$archive" "$identity" "$staging"; do
+    err "解密或归档检查失败，请重输此备份对应的私钥，或输入 0 返回。"
+    [[ ! -e "$staging" ]] || find "$staging" -xdev -depth -delete || return 1
+    read_matching_age_identity identity "此备份对应的 age 私钥文件路径" "$identity" || return 0
+  done
   echo
   echo "第 4 项：检查关键数据文件"
   [[ -s "$staging/data/db.sqlite3" ]] || { err "数据库缺失或为空。"; return 1; }
@@ -562,7 +592,7 @@ cleanup_rehearsal() {
 
 restore_rehearsal() (
   set -Eeuo pipefail
-  local temp_root="" staging_root="" identity="" archive="" staging="" container="" image="" test_name="" state="" health=""
+  local temp_root="" staging_root="" identity="" archive="" staging="" container="" image="" test_name="" state="" health="" selection_rc=0
   trap 'cleanup_rehearsal "${test_name:-}" "${temp_root:-}" "${staging_root:-}"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -579,22 +609,26 @@ restore_rehearsal() (
   docker image inspect "$image" >/dev/null 2>&1 || { err "当前镜像在本机不存在：$image。请先通过 1Panel 或 docker pull 拉取后再演练。"; return 1; }
   temp_root=$(mktemp -d /var/tmp/vw-drill.XXXXXX); chmod 700 "$temp_root"
   vw_require_free_space "$temp_root" "$((MIN_FREE_MB * 1024 * 1024))" "恢复演练下载目录" || return 1
-  select_source_archive choose "$temp_root" || return 1
+  select_source_archive choose "$temp_root" || selection_rc=$?
+  if (( selection_rc == 2 )); then return 0; elif (( selection_rc != 0 )); then return 1; fi
   archive="$SELECTED_ARCHIVE"
-  identity=$(read_default "原 age 私钥文件路径" "${AGE_IDENTITY_DEFAULT:-/root/vw-age-identity.txt}")
-  [[ -f "$identity" ]] || { err "找不到原 age 私钥。"; return 1; }
-  local pub
-  pub=$(age-keygen -y "$identity") || { err "无法读取 age 私钥。"; return 1; }
-  [[ "$pub" == "$AGE_RECIPIENT" ]] || { err "此私钥与配置中的 AGE_RECIPIENT 不匹配。"; return 1; }
+  read_matching_age_identity identity "原 age 私钥文件路径" "${AGE_IDENTITY_DEFAULT:-/root/vw-age-identity.txt}" || return 0
   staging_root=$(vw_require_tmpfs_dir "vw-drill") || {
     err "隔离恢复演练需要可用的 /dev/shm tmpfs；已停止，避免把明文写入持久磁盘。"
     return 1
   }
   staging="$staging_root/staging"
-  accept_backup_signature "$archive" || return 1
-  VW_ALLOW_UNSIGNED="$ALLOW_UNSIGNED" VW_MIN_FREE_MB="${MIN_FREE_MB:-512}" VW_STORAGE_TOOL="$STORAGE_TOOL" bash "$RESTORE_SCRIPT" "$archive" "$identity" "$staging" || { err "备份解密或 SQLite 检查失败。"; return 1; }
+  accept_backup_signature "$archive" || {
+    [[ "$?" == 2 ]] && return 0
+    return 1
+  }
+  while ! VW_ALLOW_UNSIGNED="$ALLOW_UNSIGNED" VW_TRUSTED_SIGNER="${VW_TRUSTED_SIGNER:-}" VW_MIN_FREE_MB="${MIN_FREE_MB:-512}" VW_STORAGE_TOOL="$STORAGE_TOOL" bash "$RESTORE_SCRIPT" "$archive" "$identity" "$staging"; do
+    err "备份解密或 SQLite 检查失败，请重输此备份对应的私钥，或输入 0 返回。"
+    [[ ! -e "$staging" ]] || find "$staging" -xdev -depth -delete || return 1
+    read_matching_age_identity identity "此备份对应的 age 私钥文件路径" "$identity" || return 0
+  done
   local deep_check integrity_result
-  deep_check=$(read_default "是否额外执行 SQLite PRAGMA integrity_check（比 quick_check 更彻底，耗时更长）yes/no" "no")
+  read_choice deep_check "是否额外执行 SQLite PRAGMA integrity_check（比 quick_check 更彻底，耗时更长）yes/no" "no" yes no || return 0
   if [[ "${deep_check,,}" == yes ]]; then
     info "正在执行 PRAGMA integrity_check..."
     integrity_result=$(sqlite3 -readonly "$staging/data/db.sqlite3" 'PRAGMA integrity_check;' 2>&1) || { err "SQLite integrity_check 执行失败：$integrity_result"; return 1; }
@@ -635,10 +669,11 @@ restore_rehearsal() (
 view_deployment_manifest() (
   set -Eeuo pipefail
   load_config || return 1
-  local temp identity file original
+  local temp identity file original selection_rc=0
   temp=$(mktemp -d /var/tmp/vw-manifest.XXXXXX); chmod 700 "$temp"
   trap 'rm -rf -- "$temp"' EXIT
-  select_source_archive choose "$temp" manifest || return 1
+  select_source_archive choose "$temp" manifest || selection_rc=$?
+  if (( selection_rc == 2 )); then return 0; elif (( selection_rc != 0 )); then return 1; fi
   original="$SELECTED_ARCHIVE"
   mkdir -m 700 "$temp/checked" || return 1
   file="$temp/checked/${original##*/}"
@@ -648,10 +683,15 @@ view_deployment_manifest() (
     cp -- "$original.sha256.sig" "$file.sha256.sig" || return 1
   fi
   python3 "$STORAGE_TOOL" verify-member "$file" || return 1
-  accept_backup_signature "$file" || return 1
-  identity=$(read_default "原 age 私钥文件路径" "${AGE_IDENTITY_DEFAULT:-/root/vw-age-identity.txt}")
-  [[ -f "$identity" ]] || { err "找不到 age 私钥。"; return 1; }
-  age -d -i "$identity" "$file" > "$temp/manifest.json" || { err "部署清单解密失败。"; return 1; }
+  accept_backup_signature "$file" || {
+    [[ "$?" == 2 ]] && return 0
+    return 1
+  }
+  while true; do
+    read_matching_age_identity identity "原 age 私钥文件路径" "${AGE_IDENTITY_DEFAULT:-/root/vw-age-identity.txt}" || return 0
+    age -d -i "$identity" "$file" > "$temp/manifest.json" && break
+    err "部署清单解密失败，请重新选择原 age 私钥，或输入 0 返回。"
+  done
   echo "以下清单已经进行脱敏处理，秘密变量值不会显示："
   cat "$temp/manifest.json"
   echo

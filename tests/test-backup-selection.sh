@@ -15,8 +15,12 @@ PYTHON
 chmod +x "$TMP/bin/python3"
 PATH="$TMP/bin:$PATH"
 export PATH
+source "$ROOT/scripts/manager-ui.sh"
+RED='' GREEN='' YELLOW='' BLUE='' NC=''
+vw_perf_user_wait_begin() { return 0; }
+vw_perf_user_wait_end() { return 0; }
 sed -n '/^choose_backup_name() {/,/^}/p; /^select_source_archive() {/,/^}/p' "$ROOT/scripts/vw-manager.sh" "$ROOT"/scripts/manager-*.sh > "$TMP/functions.sh"
-read_default() { local prompt="$1" default="$2" value; read -r value || true; printf '%s' "${value:-$default}"; }
+read_default() { local prompt="$1" default="$2" value; read -r value || return 1; printf '%s' "${value:-$default}"; }
 err() { printf '%s\n' "$*" >&2; }
 source "$TMP/functions.sh"
 STORAGE_TOOL="$ROOT/scripts/vw-storage.py"

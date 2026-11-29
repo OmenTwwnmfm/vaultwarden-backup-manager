@@ -4,6 +4,7 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf -- "$TMP"' EXIT
 source "$ROOT/scripts/vw-common.sh"
+source "$ROOT/scripts/manager-ui.sh"
 source "$ROOT/scripts/manager-ops.sh"
 source "$ROOT/scripts/manager-restore.sh"
 REAL_PYTHON="$(command -v python || command -v python3)"
@@ -12,6 +13,7 @@ export VW_TEST_MESSAGES="$TMP/messages"
 : > "$VW_TEST_MESSAGES"
 CONFIG_FILE="$TMP/backup.conf"
 vw_require_secure_config() { return 0; }
+RED='' GREEN='' YELLOW='' BLUE='' NC=''
 
 harness=$(cat <<'PY'
 from io import BytesIO
@@ -101,7 +103,7 @@ vw_notify success 'forced test' true
     TELEGRAM_CHAT_ID="${VW_TEST_CHAT_ID:-}"
     TELEGRAM_BOT_TOKEN="${VW_TEST_TOKEN:-}"
   }
-  read_default() { local answer; read -r answer; printf '%s\n' "${answer:-$2}"; }
+  read_default() { local answer; read -r answer || return 1; printf '%s\n' "${answer:-$2}"; }
   ok() { :; }
   err() { printf '%s\n' "$*" >&2; }
   pause() { :; }
@@ -114,7 +116,7 @@ vw_notify success 'forced test' true
   grep -Fxq 'TELEGRAM_CHAT_ID=222' "$TMP/settings"
   grep -Fxq 'NOTIFY_RESTORE_ON_FAILURE=true' "$TMP/settings"
   cp "$TMP/settings" "$TMP/prior"
-  if VW_TEST_SCENARIO=network configure_notifications <<< $'telegram\n123:fixture-token'; then exit 1; fi
+  VW_TEST_SCENARIO=network configure_notifications <<< $'telegram\n123:fixture-token'
   cmp "$TMP/prior" "$TMP/settings"
 )
 

@@ -7,6 +7,7 @@ install_helper_scripts() {
   local source_dir="$SCRIPT_DIR" module
   [[ -f "$source_dir/vw-maintenance.sh" ]] || { err "缺少 vw-maintenance.sh。"; return 1; }
   [[ -f "$source_dir/vw-storage.py" ]] || { err "缺少 vw-storage.py。"; return 1; }
+  [[ -f "$source_dir/vw-uninstall.sh" ]] || { err "缺少 vw-uninstall.sh。"; return 1; }
   for module in "${MANAGER_MODULES[@]}"; do
     [[ -f "$source_dir/$module" ]] || { err "缺少管理器模块 $module。"; return 1; }
   done
@@ -28,6 +29,7 @@ install_helper_scripts() {
   install -o root -g root -m 755 "$source_dir/vw-performance.py" /usr/local/libexec/vw-performance.py || return 1
   install -o root -g root -m 755 "$source_dir/vw-storage.py" /usr/local/libexec/vw-storage.py || return 1
   install -o root -g root -m 700 "$source_dir/vw-manager.sh" "$MANAGER_SCRIPT" || return 1
+  install -o root -g root -m 700 "$source_dir/vw-uninstall.sh" /usr/local/sbin/vw-uninstall.sh || return 1
   local project_root launcher_tmp
   project_root=$(readlink -f -- "$source_dir/..")
   [[ -f "$project_root/run.sh" ]] || { err "找不到项目 run.sh，无法安装全局命令 vbm。"; return 1; }
@@ -60,6 +62,7 @@ PYVBM
   echo "  /usr/local/sbin/vw-diagnose.sh"
   echo "  /usr/local/libexec/vw-performance.py"
   echo "  $MANAGER_SCRIPT"
+  echo "  /usr/local/sbin/vw-uninstall.sh"
   echo "  /usr/local/bin/vbm（全局启动命令）"
   echo "  /etc/logrotate.d/vaultwarden-backup"
 }
@@ -78,29 +81,35 @@ install_systemd_timer() {
   command -v systemctl >/dev/null 2>&1 || { err "当前系统没有 systemctl，无法使用 systemd timer。"; return 1; }
   local hhmm frequency calendar default_hhmm target
   echo "可选备份频率：daily（每天）、weekly（每周日）、monthly（每月 1 日）。"
-  target=$(read_default "定时备份目标（github / webdav）" "${BACKUP_TARGET:-github}")
-  [[ "$target" == github || "$target" == webdav ]] || { err "备份目标仅支持 github 或 webdav。"; return 1; }
-  if [[ "$target" == webdav ]]; then
-    python3 "$STORAGE_TOOL" list >/dev/null || return 1
-  elif [[ -z "$GITHUB_REPO" || ! -f "$GITHUB_SSH_KEY" || -z "${REPO_DIR:-}" || ! -d "$REPO_DIR/.git" ]]; then
-    err "GitHub 仓库、SSH 私钥或本地工作目录未配置，请先运行菜单 [01]。"
-    return 1
-  fi
-  frequency=$(read_default "备份频率 daily/weekly/monthly" "${BACKUP_FREQUENCY:-daily}")
-  frequency="${frequency,,}"
-  [[ "$frequency" == daily || "$frequency" == weekly || "$frequency" == monthly ]] || { err "频率仅支持 daily、weekly 或 monthly。"; return 1; }
+  while true; do
+    read_choice target "定时备份目标（github / webdav）" "${BACKUP_TARGET:-github}" github webdav || return 0
+    if [[ "$target" == webdav ]]; then
+      if ! python3 "$STORAGE_TOOL" list >/dev/null; then
+        err "WebDAV 连接失败，请检查配置后重试，或选择其他目标。"
+        continue
+      fi
+    elif [[ -z "$GITHUB_REPO" || ! -f "$GITHUB_SSH_KEY" || -z "${REPO_DIR:-}" || ! -d "$REPO_DIR/.git" ]]; then
+      err "GitHub 仓库、SSH 私钥或本地工作目录未配置。可选择其他目标，或返回菜单 [01] 配置。"
+      continue
+    fi
+    break
+  done
+  read_choice frequency "备份频率 daily/weekly/monthly" "${BACKUP_FREQUENCY:-daily}" daily weekly monthly || return 0
   default_hhmm=$(grep -oE '[0-9]{2}:[0-9]{2}:[0-9]{2}$' <<< "${SYSTEMD_TIME:-*-*-* 05:20:00}" | sed 's/:00$//')
   default_hhmm="${default_hhmm:-05:20}"
-  hhmm=$(read_default "备份执行时间（VPS 本地时间，HH:MM）" "$default_hhmm")
-  [[ "$hhmm" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]] || { err "时间格式不正确，请使用 05:20 这样的 HH:MM 格式。"; return 1; }
-  case "$frequency" in
-    daily) calendar="*-*-* ${hhmm}:00" ;;
-    weekly) calendar="Sun *-*-* ${hhmm}:00" ;;
-    monthly) calendar="*-*-01 ${hhmm}:00" ;;
-  esac
-  if command -v systemd-analyze >/dev/null 2>&1; then
-    systemd-analyze calendar "$calendar" >/dev/null 2>&1 || { err "systemd 不接受这个日历表达式：$calendar"; return 1; }
-  fi
+  while true; do
+    read_validated hhmm "备份执行时间（VPS 本地时间，HH:MM）" "$default_hhmm" input_hhmm_allowed "时间格式不正确，请使用 05:20 这样的 HH:MM 格式。" || return 0
+    case "$frequency" in
+      daily) calendar="*-*-* ${hhmm}:00" ;;
+      weekly) calendar="Sun *-*-* ${hhmm}:00" ;;
+      monthly) calendar="*-*-01 ${hhmm}:00" ;;
+    esac
+    if command -v systemd-analyze >/dev/null 2>&1 && ! systemd-analyze calendar "$calendar" >/dev/null 2>&1; then
+      err "systemd 不接受这个日历表达式：$calendar，请重新输入时间。"
+      continue
+    fi
+    break
+  done
   SYSTEMD_TIME="$calendar"
   BACKUP_FREQUENCY="$frequency"
   BACKUP_TARGET="$target"
@@ -214,31 +223,38 @@ preupgrade_backup() {
   pause
 }
 
+input_hhmm_allowed() {
+  [[ "$1" =~ ^([01][0-9]|2[0-3]):[0-5][0-9]$ ]]
+}
+
+input_secondary_target_allowed() {
+  input_choice_allowed "$1" none github webdav && [[ "${1,,}" != "$BACKUP_TARGET" ]]
+}
+
+input_webdav_retention_allowed() {
+  [[ "${1,,}" == off ]] || input_decimal_range "$1" 1 9999
+}
+
 configure_backup_policy() {
   load_config || return 1
   local retention max_mib min_free retries delay secondary snapshot remote_retention remote_keep
   echo "========== 备份策略 =========="
-  retention=$(read_default "本地备份保留天数（清理前核验远端副本）" "${RETENTION_DAYS:-30}")
-  max_mib=$(read_default "单个加密备份文件最大 MiB（建议不超过 90）" "${MAX_FILE_MIB:-90}")
-  min_free=$(read_default "数据盘最少可用空间 MB；不足则跳过备份" "${MIN_FREE_MB:-512}")
-  retries=$(read_default "GitHub 推送失败重试次数（1-10，WebDAV 不使用）" "${GIT_PUSH_RETRIES:-3}")
-  delay=$(read_default "每次重试基础等待秒数" "${GIT_RETRY_DELAY:-15}")
-  secondary=$(read_default "次目标 github / webdav / none" "${SECONDARY_TARGET:-none}")
-  snapshot=$(read_default "快照模式 stop / online" "${SNAPSHOT_MODE:-stop}")
+  read_validated retention "本地备份保留天数（清理前核验远端副本）" "${RETENTION_DAYS:-30}" input_decimal_range "保留天数必须为 1-3650。" 1 3650 || return 0
+  read_validated max_mib "单个加密备份文件最大 MiB（建议不超过 90）" "${MAX_FILE_MIB:-90}" input_decimal_range "文件限制必须为 1-95 MiB。" 1 95 || return 0
+  read_validated min_free "数据盘最少可用空间 MB；不足则跳过备份" "${MIN_FREE_MB:-512}" input_decimal_range "最少可用空间必须为 100-999999999 MB。" 100 999999999 || return 0
+  read_validated retries "GitHub 推送失败重试次数（1-10，WebDAV 不使用）" "${GIT_PUSH_RETRIES:-3}" input_decimal_range "重试次数必须为 1-10。" 1 10 || return 0
+  read_validated delay "每次重试基础等待秒数" "${GIT_RETRY_DELAY:-15}" input_decimal_range "等待秒数必须为 1-600。" 1 600 || return 0
+  read_validated secondary "次目标 github / webdav / none" "${SECONDARY_TARGET:-none}" input_secondary_target_allowed "次目标必须为 github、webdav 或 none，且不能与主目标相同。" || return 0
+  secondary="${secondary,,}"
+  read_choice snapshot "快照模式 stop / online" "${SNAPSHOT_MODE:-stop}" stop online || return 0
   if [[ "$snapshot" == online ]]; then
     warn "online 模式不停机：数据库用 SQLite .backup 保证一致，附件、Send 等文件在服务运行中打包，只是尽力而为；运行中文件变化时会重试一次后失败。生产环境推荐 stop。"
   fi
-  remote_retention=$(read_default "WebDAV 远端保留天数（0 关闭）" "${WEBDAV_RETENTION_DAYS:-0}")
-  remote_keep=$(read_default "WebDAV 至少保留最近几组" "${WEBDAV_MIN_KEEP:-7}")
-  [[ "$retention" =~ ^[0-9]+$ ]] && ((retention >= 1 && retention <= 3650)) || { err "保留天数必须为 1-3650。"; return 1; }
-  [[ "$max_mib" =~ ^[0-9]+$ ]] && ((max_mib >= 1 && max_mib <= 95)) || { err "文件限制必须为 1-95 MiB。"; return 1; }
-  [[ "$min_free" =~ ^[0-9]+$ ]] && ((min_free >= 100)) || { err "最少可用空间至少为 100 MB。"; return 1; }
-  [[ "$retries" =~ ^[0-9]+$ ]] && ((retries >= 1 && retries <= 10)) || { err "重试次数必须为 1-10。"; return 1; }
-  [[ "$delay" =~ ^[0-9]+$ ]] && ((delay >= 1 && delay <= 600)) || { err "等待秒数必须为 1-600。"; return 1; }
-  [[ "$secondary" == none || "$secondary" == github || "$secondary" == webdav ]] || { err "次目标无效。"; return 1; }
-  [[ "$secondary" != "$BACKUP_TARGET" ]] || { err "主次目标必须不同。"; return 1; }
-  [[ "$snapshot" == stop || "$snapshot" == online ]] || { err "快照模式无效。"; return 1; }
-  [[ "$remote_retention" =~ ^(0|[1-9][0-9]{0,3})$ && "$remote_keep" =~ ^[1-9][0-9]{0,3}$ ]] || { err "WebDAV 保留参数无效。"; return 1; }
+  local retention_default="${WEBDAV_RETENTION_DAYS:-0}"
+  [[ "$retention_default" == 0 ]] && retention_default=off
+  read_validated remote_retention "WebDAV 远端保留天数（1-9999，off 关闭）" "$retention_default" input_webdav_retention_allowed "请输入 1-9999，或 off 关闭。" || return 0
+  [[ "${remote_retention,,}" == off ]] && remote_retention=0
+  read_validated remote_keep "WebDAV 至少保留最近几组" "${WEBDAV_MIN_KEEP:-7}" input_decimal_range "WebDAV 最少保留组数必须为 1-9999。" 1 9999 || return 0
   RETENTION_DAYS="$retention"; MAX_FILE_MIB="$max_mib"; MIN_FREE_MB="$min_free"; GIT_PUSH_RETRIES="$retries"; GIT_RETRY_DELAY="$delay"
   SECONDARY_TARGET="$secondary"
   SNAPSHOT_MODE="$snapshot"

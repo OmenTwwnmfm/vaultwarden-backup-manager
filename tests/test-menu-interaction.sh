@@ -5,6 +5,9 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP=$(mktemp -d)
 trap 'rm -rf -- "$TMP"' EXIT
 VW_TEST_REAL_PYTHON="$(command -v python || command -v python3)"
+source "$ROOT/scripts/manager-ui.sh"
+vw_perf_user_wait_begin() { return 0; }
+vw_perf_user_wait_end() { return 0; }
 
 sed -n '/^show_backup_locations() {/,/^}/p; /^choose_backup_name() {/,/^}/p; /^manage_backup_history() {/,/^}/p; /^manage_history() (/,/^)/p; /^render_main_menu() {/,/^}/p; /^main_menu() {/,/^}/p' "$ROOT/scripts/vw-manager.sh" "$ROOT"/scripts/manager-*.sh > "$TMP/functions.sh"
 source "$TMP/functions.sh"
@@ -24,7 +27,7 @@ ok() { printf '%s\n' "$*"; }
 read_default() {
   local prompt="$1" default="$2" value
   printf '%s\n' "$prompt" >> "$TMP/prompts"
-  read -r value || true
+  read -r value || return 1
   printf '%s' "${value:-$default}"
 }
 confirm_yes_upper() {
@@ -101,10 +104,7 @@ grep -Fq "删除 $second_archive 及其配套文件" "$TMP/prompts"
 manage_backup_history <<< $'3\n0' >/dev/null
 manage_backup_history <<< $'3\n' >/dev/null
 manage_backup_history <<< $'3\n1\nno' >/dev/null
-if manage_backup_history <<< $'3\n3' >/dev/null 2>&1; then
-  echo 'FAIL: accepted an out-of-range delete index' >&2
-  exit 1
-fi
+manage_backup_history <<< $'3\n3\n0' >/dev/null 2>&1
 [[ "$(cat "$TMP/deleted")" == "$second_archive" ]]
 
 lock_status=1
@@ -178,7 +178,7 @@ for rehearsal_status in 0 1; do
 done
 
 dispatch=$(sed -n '/^main_menu() {/,/^}/p' "$ROOT/scripts/vw-manager.sh")
-handlers=(configure_wizard manual_backup_menu check_configuration show_logs verify_github_backup view_deployment_manifest performance_monitor restore_from_github restore_rehearsal manage_backup_history manage_local_backups configure_webdav upload_local_webdav install_systemd_timer systemd_timer_status pause_systemd_timer resume_systemd_timer configure_notifications preupgrade_backup generate_diagnostics configure_backup_policy update_installed_scripts check_for_project_updates)
+handlers=(configure_wizard manual_backup_menu check_configuration show_logs verify_github_backup view_deployment_manifest performance_monitor restore_from_github restore_rehearsal manage_backup_history manage_local_backups configure_webdav upload_local_webdav install_systemd_timer systemd_timer_status pause_systemd_timer resume_systemd_timer configure_notifications preupgrade_backup generate_diagnostics configure_backup_policy update_installed_scripts check_for_project_updates uninstall_manager)
 for index in "${!handlers[@]}"; do
   number=$((index + 1))
   if ((number < 10)); then number="$number|0$number"; fi

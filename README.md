@@ -4,13 +4,13 @@
 
 **交互式备份 · age 加密 · GitHub / WebDAV 异地备份 · 灾难恢复 · systemd 自动运维**
 
-面向 Ubuntu / Debian 上通过 Docker 部署（1Panel 应用商店、docker compose 或 docker run）的 Vaultwarden（SQLite）
+适用于 Ubuntu / Debian 上以 Docker 部署的 Vaultwarden（SQLite），支持 Docker Compose、`docker run` 和 1Panel 应用商店
 
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%20%7C%20Debian-blue)
 ![Deploy](https://img.shields.io/badge/deploy-1Panel%20%7C%20Compose%20%7C%20Docker-1677ff)
 ![Encryption](https://img.shields.io/badge/encryption-age-16a34a)
 ![Scheduler](https://img.shields.io/badge/scheduler-systemd-6d28d9)
-[![Version](https://img.shields.io/badge/version-1.6.5-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.6.5)
+[![Version](https://img.shields.io/badge/version-1.6.6-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.6.6)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Tests](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/actions/workflows/ci.yml/badge.svg)
 
@@ -20,15 +20,15 @@
 
 ## 项目简介
 
-Vaultwarden 将用户密码库保存在自己的服务器上，因此需要可靠的异地备份和可验证的恢复流程。本项目提供一个面向 Docker 部署版 Vaultwarden（1Panel 应用商店、docker compose 或 docker run）的交互式运维管理器，帮助管理员发现正确的 Docker 容器和 `/data` 主机挂载目录，将完整数据目录加密后同步到独立的 GitHub Private 仓库或 WebDAV 专用目录，并在需要时从历史备份恢复。
+`vaultwarden-backup-manager` 是面向 Docker 部署的 Vaultwarden（SQLite）的交互式备份与恢复工具。它发现目标容器及其 `/data` 挂载位置，使用 age 加密完整数据目录并签名校验文件，可同步到独立的 GitHub 私有仓库或 WebDAV 专用目录，并支持恢复前验证和隔离演练。
 
-项目重点不是再部署一套 Vaultwarden，而是保护已经在运行的现有实例。1Panel 或你自己的 compose 文件继续负责应用安装、Docker、域名、HTTPS 证书和反向代理；本项目负责数据备份、校验、通知、历史管理和灾难恢复。
+本工具保护已有实例，由 systemd 定时执行备份，并提供验证、通知、历史管理和灾难恢复。不需要安装 1Panel，也不会替你安装或升级 Vaultwarden、配置域名、HTTPS 或反向代理。
 
 兄弟项目 [vaultwarden-hardening-manager](https://github.com/OmenTwwnmfm/vaultwarden-hardening-manager)（`vhm`）管「门锁不坏」：安全体检、SSH 双因素、Fail2Ban、防火墙和变更回滚；本项目管「数据不丢」。建议先用 vhm 加固，再用本项目备份。
 
 > **源码仓库与备份存储必须分离。** 本仓库仅放项目代码和文档。GitHub 备份目标须使用独立 Private 仓库，WebDAV 须使用专用目录。不要把数据库、附件、age 私钥、SSH 私钥、WebDAV 凭据、真实配置或其他秘密提交到源码仓库。
 
-**当前版本：[`v1.6.5`](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.6.5)。** 新增独立的恢复成功和失败通知，菜单 `[18]` 可用 Bot Token 和一次性私聊配对码自动获取 Telegram Chat ID。本版的真机复测结果及未覆盖场景见 [支持矩阵](docs/支持矩阵.md)，升级前请阅读 [更新日志](CHANGELOG.md)。
+**当前版本：[`v1.6.6`](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.6.6)。** 配置和选择步骤支持原地重试及 `0` 返回；`[01]` 可修改已有配置；`[24]` 可按类别卸载。恢复旧签名备份时，可核对指纹后临时信任旧公钥，不更换本机签名密钥。升级步骤和真机验证范围见 [更新日志](CHANGELOG.md#v166---配置重试旧备份恢复与按类别卸载2026-11-29)及[支持矩阵](docs/支持矩阵.md#v166-真机功能复测2026-11-29)。
 
 ## 主菜单预览
 
@@ -46,19 +46,24 @@ sudo bash ./run.sh
 
 ## 操作确认输入
 
-所有需要输入 `YES` 的风险确认均已统一为大小写不敏感：输入 `yes`、`YES` 或 `Yes` 都可以继续；其他输入均取消。不会因为大小写不同而误取消操作。
+所有需要输入 `YES` 的风险确认均已统一为大小写不敏感：完整输入 `yes`、`YES` 或 `Yes` 都可以继续。不会因为大小写不同而误取消操作。
+
+配置参数或选择编号填错时会停留在当前字段重填，前面已填正确的字段继续保留。风险操作仅在完整输入 `yes` 后执行。主菜单 `0` 退出，子菜单或配置输入 `0` 返回 / 取消，读到输入结束也会停止，不会把默认值当作确认。需要关闭 WebDAV 远端保留时填写 `off`，与 `0` 返回区分。
 
 ## 功能特点
 
 ### 备份签名与多目标
 
-首次配置后在 `[03]` 初始化独立的备份签名密钥，并把 `/etc/vaultwarden-backup-signing/allowed_signers` 留存到离线介质。各版本的变更见 [CHANGELOG](CHANGELOG.md)。
+本机签名尚未配置时，用 `[03]` 初始化独立的备份签名密钥；离线留存签名公钥（`backup.pub` 或 `allowed_signers` 中对应的一行）及其 SHA256 指纹。各版本的变更见 [CHANGELOG](CHANGELOG.md)。
 
 - 新备份和部署清单各带 `.sha256.sig`。恢复、解密验证和读取清单会验签。已知来源的无签名旧备份可以逐次输入 `UNSIGNED` 继续。
+- 备份或清单的签名有效、但本机不信任该签名者时，`[05]` 验证、`[06]` 查看清单、`[08]` 恢复和 `[09]` 演练会提示输入一行旧签名公钥。验签通过后，须用独立的可信记录核对 SHA256 指纹再确认；旧公钥仅用于本次操作，不写入 `allowed_signers`。签名无效或内容被篡改时直接停止。
+- 恢复前的回滚快照与后续新备份均由本机现有签名密钥签名。恢复不会更换该密钥，也不会自动触发新的常规备份。
 - `[03]` 显示密钥和可信签名者名单的路径及文件状态。各文件的保存方式及三种恢复来源所需文件见[备份签名与迁移](docs/完整使用手册.md#备份签名与迁移)。
 - 本地自动清理前核对远端副本。菜单 `[10]` 删除 GitHub 文件后保留本地备份，可用 `[11]` 单独清理。
 - `PRIMARY_TARGET` 和可选的 `SECONDARY_TARGET` 共用一次快照。上传失败的目标进入待补传队列，下一次运行会尝试补传。
 - `vbm status` 显示快照、远端核验和演练记录。菜单 `[23]` 跟踪源码仓库的 `main` 分支。
+- 菜单 `[24]` 或 `vbm uninstall` 按类别卸载；删除前分别说明用途，每类一次确认即可删除该类全部文件，其他类别可选择保留以便重装复用。Vaultwarden 容器、`/data` 和远端仓库始终不由卸载处理。
 
 ### 菜单结构
 
@@ -233,8 +238,8 @@ sudo bash ./run.sh
 2. 扫描 Vaultwarden 候选容器；多个候选项会要求你选择。
 3. 通过 `docker inspect` 自动读取容器内 `/data` 对应的主机路径，并确认其中有非空 `db.sqlite3`。
 4. 检查并按需安装 `age`、`git`、`openssh-client`、`sqlite3`、`python3`、`logrotate` 等工具。
-5. 创建 GitHub 专用 SSH Deploy Key。将显示的 `.pub` 公钥添加到备份仓库的 **Settings → Deploy keys**，并勾选 **Allow write access**。
-6. 输入现有 age 公钥，或在首次部署时生成一套新的 age 密钥。若你已有历史备份，必须沿用原公钥，不能新生成密钥替代。
+5. 选择新建或复用 GitHub 专用 SSH Deploy Key。新建会替换指定私钥和 `.pub`；复用会跳过生成。将公钥添加到备份仓库的 **Settings → Deploy keys**，并勾选 **Allow write access**。本地 Git 工作目录属于其他仓库时，可确认清除并重建，或保留并另选目录。
+6. 复用时输入完整 `age1...` 公钥；新建时如果指定私钥已存在，须三次确认已离线保存旧私钥才替换。新密钥先生成和验证，失败保留原文件。旧备份仍需要原私钥，生成新密钥不能替代它。
 7. 设置本地备份目录和保留天数，GitHub 目标另配置 Git 工作目录，核对目标容器与数据路径后输入 `yes` 确认（不区分大小写，`yes` / `YES` / `Yes` 均可）。
 
 age 私钥必须复制到至少两份离线安全位置并验证可读。日常备份只需要公钥，不需要把私钥长期放在 VPS。
@@ -303,7 +308,7 @@ tail -n 100 /var/log/vaultwarden-backup.log
 
 备份工作器检查容器、`/data`、可用空间、SQLite、归档和密文 SHA256，并核验 GitHub 远端提交或 WebDAV 回读哈希。在 `[05]` 临时提供原 age 私钥可执行解密和 SQLite 校验；明文暂存目录必须位于 `/dev/shm` tmpfs，空间不足时拒绝执行。在 `[09]` 可用无网络、无端口映射的临时容器演练恢复并检查能否启动。
 
-恢复流程在正式覆盖数据前会先解密到暂存目录、检查数据库，并加密保存当前生产数据为 `pre-restore-*.tar.gz.age` 回滚快照。恢复后会等待容器达到 running/healthy；健康检查失败时会尝试回滚。即使工具报告恢复成功，也必须人工登录原账户检查密码库、附件、TOTP 和客户端同步。确认前不要删除回滚快照。
+恢复流程在正式覆盖数据前会先解密到暂存目录、检查数据库，并加密保存当前生产数据为 `pre-restore-*.tar.gz.age` 回滚快照。若本机配置的 age 公钥与本次恢复私钥对应的公钥不同，回滚快照会同时加密给两者，任一对应私钥均可解密。恢复后会等待容器达到 running/healthy；健康检查失败时会尝试回滚。即使工具报告恢复成功，也必须人工登录原账户检查密码库、附件、TOTP 和客户端同步。确认前不要删除回滚快照。
 
 ## 升级前保护与部署清单
 
@@ -324,9 +329,9 @@ GitHub 历史只增不减，删除备份不会缩小仓库。`[03]` 和 `vbm sta
 
 1. 在新 VPS 上用原部署方式（1Panel、docker compose 或 docker run）创建兼容版本的 Vaultwarden 容器，`/data` 挂载到主机；不要创建新用户。
 2. 配置好原域名、HTTPS 和必要的应用参数（1Panel 应用参数或 compose 环境变量）。
-3. 从 GitHub 取得项目源码，运行管理器菜单 1；目标应是新应用的 `/data` 主机挂载路径，但 age 公钥必须填写旧备份使用的原公钥。
-4. 为新 VPS 创建新的 GitHub Deploy Key，并给备份仓库写权限；旧 VPS 已销毁时可以移除旧 Deploy Key。
-5. 将离线保存的原 age 私钥临时复制到新 VPS，运行菜单 `[08]` 选择旧备份恢复。恢复完成并确认成功后，安全删除 VPS 上临时私钥副本。
+3. 从 GitHub 取得项目源码，运行 `[01]`，选择新应用的 `/data` 主机挂载路径和备份来源。若打算继续沿用原 age 密钥加密新备份，填原公钥；解密旧备份始终要用它对应的原私钥。
+4. 从 GitHub 私库恢复需要仓库读取权限，之后继续上传才需要写权限；从 WebDAV 恢复可用 `[12]` 配置能读取原备份目录的凭据。若本机签名尚未初始化，用 `[03]` 初始化，不需要复制旧签名私钥。
+5. 用离线保存的原 age 私钥和 `[08]` 选择旧备份恢复。若提示需要旧签名公钥，输入来自可信来源的公钥，核对指纹后确认；不必复制旧 `allowed_signers` 到本机。恢复完成并确认成功后，安全删除 VPS 上临时 age 私钥副本。
 6. 用原用户主密码登录并检查数据。随后在菜单 `[14]` 启用新 VPS 的 systemd timer，并手动备份一次确认上传成功。
 
 每位用户仍需自己的 Vaultwarden 主密码和登录两步验证设备/恢复码。服务器备份保存的是密码库数据，不会恢复用户主密码明文，也不能代替个人保存的 MFA 恢复码。

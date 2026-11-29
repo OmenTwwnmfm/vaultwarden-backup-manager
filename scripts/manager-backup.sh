@@ -39,15 +39,14 @@ run_backup_now() {
 manual_backup_menu() {
   load_config || return 1
   local target
-  target=$(read_default "立即备份目标（github / webdav）" "${BACKUP_TARGET:-github}")
-  [[ "$target" == github || "$target" == webdav ]] || { err "备份目标仅支持 github 或 webdav。"; return 1; }
+  read_choice target "立即备份目标（github / webdav；0 返回）" "${BACKUP_TARGET:-github}" github webdav || return 0
   run_backup_now "$target"
 }
 
 manage_backup_history() {
   load_config || return 1
   local source
-  source=$(read_default "历史备份来源（1 GitHub / 2 本地 / 3 WebDAV）" "1")
+  read_choice source "历史备份来源（1 GitHub / 2 本地 / 3 WebDAV；0 返回）" "1" 1 2 3 || return 0
   case "$source" in
     1)
       [[ -n "$GITHUB_REPO" ]] || { err "尚未配置 GitHub。"; return 1; }
@@ -95,11 +94,12 @@ manage_local_backups() (
     printf '  %d) %s\n     %s | %s | %s 个文件 | %s | %s\n' "$((index + 1))" "$name" "$kind" "$(vw_format_bytes "$bytes")" "$count" "$protection" "$state"
   done
   echo "删除范围为所选本地密文、SHA256 和配套部署清单。"
-  choice=$(read_default "输入要删除的备份组编号（0 返回）" "0")
-  [[ "$choice" == 0 ]] && return 0
-  [[ "$choice" =~ ^[1-9][0-9]{0,5}$ ]] && ((choice <= ${#rows[@]})) || { err "编号无效。"; return 1; }
-  IFS=$'\t' read -r name bytes count kind protection state <<< "${rows[$((choice - 1))]}"
-  [[ "$protection" != 已保护 ]] || { err "备份已被 .keep 保护。"; return 1; }
+  while :; do
+    read_validated choice "输入要删除的备份组编号（0 返回）" "0" input_decimal_range "编号无效，请重新输入。" 1 "${#rows[@]}" || return 0
+    IFS=$'\t' read -r name bytes count kind protection state <<< "${rows[$((10#$choice - 1))]}"
+    [[ "$protection" != 已保护 ]] && break
+    err "备份已被 .keep 保护，请选择其他备份，或输入 0 返回。"
+  done
   warn "将删除本地备份 $name，共 $(vw_format_bytes "$bytes")。"
   confirm_yes_upper "确认删除这组本地备份？" || return 0
   python3 "$STORAGE_TOOL" local-delete "$BACKUP_DIR" "$name" --data-dir "$DATA_DIR" --repo-dir "${REPO_DIR:-}" || return 1
@@ -107,19 +107,56 @@ manage_local_backups() (
 )
 
 configure_webdav() (
-  mkdir -p /run/lock
-  exec 8>"/run/lock/vaultwarden-backup.lock"
-  flock -n 8 || { err "另一个备份、恢复或清理操作正在运行。"; return 1; }
-  local url username webdav_secret
-  echo "请输入已创建的 WebDAV 专用备份目录完整 HTTPS 地址。"
-  url=$(read_default "WebDAV 目录 URL" "")
-  username=$(read_default "WebDAV 用户名" "")
-  read -r -s -p "WebDAV 密码或应用密码（隐藏输入）: " webdav_secret || return 1
-  echo
-  printf '%s\0%s\0%s\0' "$url" "$username" "$webdav_secret" | python3 "$STORAGE_TOOL" configure || return 1
-  unset webdav_secret
-  ok "WebDAV 凭据已保存至 /etc/vaultwarden-webdav.json，权限为 600。"
+  if [[ "${1:-}" != wizard-locked ]]; then
+    mkdir -p "$(dirname -- "$BACKUP_LOCK_FILE")" || return 1
+    exec 8>"$BACKUP_LOCK_FILE" || return 1
+    flock -n 8 || { err "另一个备份、恢复或清理操作正在运行。"; return 1; }
+  fi
+  configure_webdav_credentials "${2:-$WEBDAV_CONFIG_FILE}"
 )
+
+webdav_username_valid() {
+  [[ -n "$1" && "$1" != *:* && "$1" != *$'\r'* ]]
+}
+
+configure_webdav_credentials() {
+  local destination="${1:-$WEBDAV_CONFIG_FILE}" url="" username="" webdav_secret="" action="retry" edit_fields=true
+  echo "请输入已创建的 WebDAV 专用备份目录完整 HTTPS 地址。"
+  while :; do
+    if [[ "$edit_fields" == true ]]; then
+      read_validated url "WebDAV 目录 URL（0 返回）" "$url" vw_notify_url_allowed "请输入有效的 HTTPS 地址（仅本机回环允许 HTTP）。" || return 2
+      read_validated username "WebDAV 用户名（0 返回）" "$username" webdav_username_valid "用户名不能为空，不能包含冒号或回车。" || return 2
+    fi
+    while :; do
+      vw_perf_user_wait_begin
+      if read -r -s -p "WebDAV 密码或应用密码（隐藏输入；0 返回）: " webdav_secret; then
+        vw_perf_user_wait_end
+      else
+        vw_perf_user_wait_end
+        echo
+        return 2
+      fi
+      echo
+      case "$webdav_secret" in 0|00|q|Q) return 2 ;; esac
+      [[ -n "$webdav_secret" && "$webdav_secret" != *$'\r'* ]] && break
+      err "密码不能为空，不能包含回车，请在此重新输入。"
+    done
+    if printf '%s\0%s\0%s\0' "$url" "$username" "$webdav_secret" | python3 "$STORAGE_TOOL" --config "$destination" configure; then
+      unset webdav_secret
+      if [[ "$destination" == "$WEBDAV_CONFIG_FILE" ]]; then
+        ok "WebDAV 凭据已保存至 $WEBDAV_CONFIG_FILE，权限为 600。"
+      else
+        ok "WebDAV 连接验证通过；凭据已安全暂存，最终确认后才会替换当前配置。"
+      fi
+      return 0
+    fi
+    unset webdav_secret
+    err "WebDAV 配置未通过，请检查地址和凭据后重试。"
+    read_choice action "1 仅重输密码 / 2 修改地址和用户名 / 0 返回" "1" 1 2 || return 2
+    edit_fields=false
+    [[ "$action" != 2 ]] || edit_fields=true
+  done
+}
 
 upload_local_webdav() (
   load_config || return 1
@@ -162,12 +199,16 @@ manage_history() (
   done
   echo
   echo "操作：1 永久保留；2 取消永久保留；3 从当前分支删除；0 返回。"
-  read -r -p "请选择操作: " action
-  [[ "$action" =~ ^[0-3]$ ]] || { err "操作无效。"; return 1; }
-  (( action == 0 )) && return 0
-  read -r -p "输入备份编号: " choice || return 1
-  [[ "$choice" =~ ^[1-9][0-9]{0,5}$ ]] && ((choice <= ${#files[@]})) || { err "编号无效。"; return 1; }
-  file="${files[$((choice-1))]}"
+  read_choice action "请选择操作（0 返回）" "0" 1 2 3 || return 0
+  while :; do
+    read_validated choice "输入备份编号（0 返回）" "0" input_decimal_range "编号无效，请重新输入。" 1 "${#files[@]}" || return 0
+    file="${files[$((10#$choice-1))]}"
+    if [[ "$action" == 3 && ( -e "$repo_tmp/$file.keep" || -L "$repo_tmp/$file.keep" || -e "$repo_tmp/${file%.tar.gz.age}.manifest.json.age.keep" || -L "$repo_tmp/${file%.tar.gz.age}.manifest.json.age.keep" ) ]]; then
+      err "该备份组已标记为永久保留，请先取消保护，或选择其他备份。"
+      continue
+    fi
+    break
+  done
   base="${file%.tar.gz.age}"
   manifest="${base}.manifest.json.age"
   case "$action" in

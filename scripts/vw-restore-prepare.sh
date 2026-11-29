@@ -84,7 +84,11 @@ if [[ -e "$ARCHIVE.sha256.sig" || -L "$ARCHIVE.sha256.sig" ]]; then
   cp -- "$ARCHIVE.sha256.sig" "$archive_copy.sha256.sig"
 fi
 python3 "$STORAGE_TOOL" verify "$archive_copy"
-python3 "$STORAGE_TOOL" verify-signature "$archive_copy" || {
+if [[ -n "${VW_TRUSTED_SIGNER:-}" ]]; then
+  printf '%s\n' "$VW_TRUSTED_SIGNER" | python3 "$STORAGE_TOOL" verify-signature-candidate "$archive_copy"
+else
+  python3 "$STORAGE_TOOL" verify-signature "$archive_copy"
+fi || {
   signature_status=$?
   [[ "$signature_status" == 3 && "${VW_ALLOW_UNSIGNED:-0}" == 1 ]] || exit 1
 }

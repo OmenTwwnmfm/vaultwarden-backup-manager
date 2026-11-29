@@ -5,7 +5,7 @@ set -Eeuo pipefail
 umask 077
 unset VW_CONFIG_FILE VW_LOG_FILE VW_LOCK_FILE VW_STATE_DIR VW_COMMON_LIB VW_MANIFEST_TOOL VW_ARCHIVE_CHECK_TOOL VW_MIN_FREE_MB VW_PERF_FILE VW_PERF_LOCK_FILE VW_DIAG_REPORT_DIR
 
-VERSION="1.6.5"
+VERSION="1.6.6"
 CONFIG_FILE="/etc/vaultwarden-backup.conf"
 BACKUP_SCRIPT="/usr/local/sbin/vw-backup.sh"
 RESTORE_SCRIPT="/usr/local/sbin/vw-restore-prepare.sh"
@@ -170,7 +170,8 @@ sections = [
         "[20] 生成系统诊断报告",
         "[21] 配置备份策略",
         "[22] 同步已安装后台脚本",
-        "[23] 检查 / 更新项目源码并同步后台脚本"]),
+        "[23] 检查 / 更新项目源码并同步后台脚本",
+        "[24] 卸载备份管理器（按类别选择保留或删除）"]),
 ]
 for title, items in sections:
     row(title)
@@ -196,7 +197,8 @@ main_menu() {
       restore) restore_from_github choose ;;
       verify) verify_github_backup choose ;;
       drill) restore_rehearsal ;;
-      *) err "用法：vbm [backup|restore|verify|status|drill]" ; return 2 ;;
+      uninstall) uninstall_manager ;;
+      *) err "用法：vbm [backup|restore|verify|status|drill|uninstall]" ; return 2 ;;
     esac
     return $?
   fi
@@ -209,7 +211,7 @@ main_menu() {
     clear 2>/dev/null || true
     (load_config >/dev/null 2>&1 || true; render_main_menu)
     warn_if_helpers_stale
-    read -r -p "请选择操作 [00-23]: " choice || exit 0
+    read -r -p "请选择操作 [00-24]: " choice || exit 0
     case "$choice" in
       1|01) configure_wizard || pause ;;
       2|02) manual_backup_menu || true ;;
@@ -234,8 +236,9 @@ main_menu() {
       21) configure_backup_policy || pause ;;
       22) update_installed_scripts || pause ;;
       23) check_for_project_updates || warn "本次未更新项目源码。"; pause ;;
+      24) uninstall_manager || pause ;;
       0|00) echo "已退出。"; exit 0 ;;
-      *) warn "无效选项，请输入 00-23。"; sleep 1 ;;
+      *) warn "无效选项，请输入 00-24。"; sleep 1 ;;
     esac
   done
 }

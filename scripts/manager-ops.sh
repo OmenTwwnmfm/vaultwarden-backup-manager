@@ -6,64 +6,75 @@
 configure_notifications() {
   load_config || return 1
   echo "通知支持：none（关闭）、telegram、ntfy、webhook。通知失败不会影响备份或恢复结果。"
-  local method
-  method=$(read_default "通知方式" "${NOTIFY_METHOD:-none}")
-  method="${method,,}"
-  case "$method" in
-    none|telegram|ntfy|webhook) ;;
-    *) err "不支持的通知方式。"; return 1 ;;
-  esac
-  NOTIFY_METHOD="$method"
+  local method token chat_id ntfy_url ntfy_token webhook_url notify_success notify_failure restore_success restore_failure retry_choice
+  read_choice method "通知方式" "${NOTIFY_METHOD:-none}" none telegram ntfy webhook || return 0
+  token="${TELEGRAM_BOT_TOKEN:-}"; chat_id="${TELEGRAM_CHAT_ID:-}"
+  ntfy_url="${NTFY_URL:-}"; ntfy_token="${NTFY_TOKEN:-}"; webhook_url="${WEBHOOK_URL:-}"
   case "$method" in
     telegram)
-      local token token_prompt="Telegram Bot Token（输入内容不会回显）"
-      if [[ -n "$TELEGRAM_BOT_TOKEN" && -n "$TELEGRAM_CHAT_ID" ]]; then token_prompt+="，直接回车保留当前配对"; fi
-      if ! read -r -s -p "$token_prompt: " token; then echo; return 1; fi
-      echo
-      if [[ -n "$token" ]]; then
-        TELEGRAM_CHAT_ID=$(printf '%s\n' "$token" | vw_telegram_chat_id) || return 1
-        TELEGRAM_BOT_TOKEN="$token"
-        ok "已识别 Telegram 私聊 Chat ID。"
-      elif [[ -z "$TELEGRAM_BOT_TOKEN" || -z "$TELEGRAM_CHAT_ID" ]]; then
+      local token_prompt="Telegram Bot Token（输入内容不会回显）" token_input
+      if [[ -n "$token" && -n "$chat_id" ]]; then token_prompt+="，直接回车保留当前配对"; fi
+      while true; do
+        read_secret token_input "$token_prompt" || return 0
+        if [[ -n "$token_input" ]]; then
+          if ! chat_id=$(printf '%s\n' "$token_input" | vw_telegram_chat_id); then
+            err "Telegram 配对未完成。请检查 Token 和网络后重新输入，或输入 0 返回。"
+            continue
+          fi
+          token="$token_input"
+          ok "已识别 Telegram 私聊 Chat ID。"
+          break
+        elif [[ -n "$token" && -n "$chat_id" ]]; then
+          break
+        fi
         err "首次配置 Telegram 必须输入 Bot Token。"
-        return 1
-      fi
+      done
       ;;
     ntfy)
-      NTFY_URL=$(read_default "ntfy 完整 Topic URL（例如 https://ntfy.sh/your-private-topic）" "${NTFY_URL:-}")
-      vw_notify_url_allowed "$NTFY_URL" || { err "ntfy 地址必须使用 https://（仅本机 localhost/127.0.0.1 允许 http://），避免 Token 和告警内容明文传输。"; return 1; }
-      read -r -p "ntfy Access Token（没有则直接回车）: " -s NTFY_TOKEN; echo
+      read_validated ntfy_url "ntfy 完整 Topic URL（例如 https://ntfy.sh/your-private-topic）" "$ntfy_url" vw_notify_url_allowed "ntfy 地址必须使用 https://（仅本机 localhost/127.0.0.1 允许 http://）。" || return 0
+      read_secret ntfy_token "ntfy Access Token（没有则直接回车）" || return 0
       ;;
     webhook)
-      read -r -p "Webhook URL（输入内容不会回显）: " -s WEBHOOK_URL; echo
-      vw_notify_url_allowed "$WEBHOOK_URL" || { err "Webhook 地址必须使用 https://（仅本机 localhost/127.0.0.1 允许 http://）。"; return 1; }
+      while true; do
+        read_secret webhook_url "Webhook URL（输入内容不会回显）" || return 0
+        vw_notify_url_allowed "$webhook_url" && break
+        err "Webhook 地址必须使用 https://（仅本机 localhost/127.0.0.1 允许 http://）。"
+      done
       ;;
     none)
-      TELEGRAM_BOT_TOKEN=""; TELEGRAM_CHAT_ID=""; NTFY_URL=""; NTFY_TOKEN=""; WEBHOOK_URL=""
+      token=""; chat_id=""; ntfy_url=""; ntfy_token=""; webhook_url=""
       ;;
   esac
-  NOTIFY_ON_SUCCESS=$(read_default "是否发送备份成功通知 true/false" "${NOTIFY_ON_SUCCESS:-true}")
-  NOTIFY_ON_FAILURE=$(read_default "是否发送备份失败通知 true/false" "${NOTIFY_ON_FAILURE:-true}")
-  NOTIFY_RESTORE_ON_SUCCESS=$(read_default "是否发送恢复成功通知 true/false" "${NOTIFY_RESTORE_ON_SUCCESS:-false}")
-  NOTIFY_RESTORE_ON_FAILURE=$(read_default "是否发送恢复失败通知 true/false" "${NOTIFY_RESTORE_ON_FAILURE:-false}")
-  local setting
-  for setting in "$NOTIFY_ON_SUCCESS" "$NOTIFY_ON_FAILURE" "$NOTIFY_RESTORE_ON_SUCCESS" "$NOTIFY_RESTORE_ON_FAILURE"; do
-    case "${setting,,}" in true|false|1|0|yes|no) ;; *) err "通知开关必须使用 true 或 false。"; return 1 ;; esac
-  done
+  read_notification_switch notify_success "是否发送备份成功通知 true/false" "${NOTIFY_ON_SUCCESS:-true}" || return 0
+  read_notification_switch notify_failure "是否发送备份失败通知 true/false" "${NOTIFY_ON_FAILURE:-true}" || return 0
+  read_notification_switch restore_success "是否发送恢复成功通知 true/false" "${NOTIFY_RESTORE_ON_SUCCESS:-false}" || return 0
+  read_notification_switch restore_failure "是否发送恢复失败通知 true/false" "${NOTIFY_RESTORE_ON_FAILURE:-false}" || return 0
+  NOTIFY_METHOD="$method"; TELEGRAM_BOT_TOKEN="$token"; TELEGRAM_CHAT_ID="$chat_id"
+  NTFY_URL="$ntfy_url"; NTFY_TOKEN="$ntfy_token"; WEBHOOK_URL="$webhook_url"
+  NOTIFY_ON_SUCCESS="$notify_success"; NOTIFY_ON_FAILURE="$notify_failure"
+  NOTIFY_RESTORE_ON_SUCCESS="$restore_success"; NOTIFY_RESTORE_ON_FAILURE="$restore_failure"
   vw_update_config_values "NOTIFY_METHOD=$NOTIFY_METHOD" "TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}" "TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}" \
     "NTFY_URL=${NTFY_URL:-}" "NTFY_TOKEN=${NTFY_TOKEN:-}" "WEBHOOK_URL=${WEBHOOK_URL:-}" \
     "NOTIFY_ON_SUCCESS=$NOTIFY_ON_SUCCESS" "NOTIFY_ON_FAILURE=$NOTIFY_ON_FAILURE" \
     "NOTIFY_RESTORE_ON_SUCCESS=$NOTIFY_RESTORE_ON_SUCCESS" "NOTIFY_RESTORE_ON_FAILURE=$NOTIFY_RESTORE_ON_FAILURE" || { err "保存通知配置失败。"; return 1; }
   ok "通知配置已保存到权限为 600 的配置文件。"
   if [[ "$NOTIFY_METHOD" != none ]]; then
-    if vw_notify success "Vaultwarden Backup Manager notification test from $(hostname)." true; then
-      ok "测试通知已被服务端接受。"
-    else
+    while ! vw_notify success "Vaultwarden Backup Manager notification test from $(hostname)." true; do
       err "测试通知发送失败；请检查接收 ID、凭据、URL 和网络。"
-      return 1
-    fi
+      read_choice retry_choice "测试通知失败（1 重试 / 2 重新配置）" "1" 1 2 || return 0
+      if [[ "$retry_choice" == 2 ]]; then configure_notifications; return $?; fi
+    done
+    ok "测试通知已被服务端接受。"
   fi
   pause
+}
+
+read_notification_switch() {
+  local notification_destination="$1" notification_prompt="$2" notification_default="${3,,}" notification_value
+  case "$notification_default" in 0|no) notification_default=false ;; 1|yes) notification_default=true ;; esac
+  read_choice notification_value "$notification_prompt" "$notification_default" true false yes no 1 || return 2
+  case "$notification_value" in yes|1) notification_value=true ;; no) notification_value=false ;; esac
+  printf -v "$notification_destination" '%s' "$notification_value"
 }
 
 generate_diagnostics() {
@@ -100,7 +111,7 @@ generate_diagnostics() {
 }
 
 performance_monitor() {
-  local tool="$SCRIPT_DIR/vw-performance.py" choice perf_file="/var/lib/vaultwarden-backup/performance.tsv"
+  local tool="$SCRIPT_DIR/vw-performance.py" choice run_id perf_file="/var/lib/vaultwarden-backup/performance.tsv"
   [[ -f "$tool" ]] || tool="/usr/local/libexec/vw-performance.py"
   [[ -f "$tool" ]] || { err "找不到性能分析工具，请从项目目录运行菜单 [22]。"; pause; return 1; }
   if [[ ! -f "$perf_file" ]]; then
@@ -121,13 +132,16 @@ performance_monitor() {
     echo "│ [4] 导出完整 CSV 性能记录                                     │"
     echo "│ [0] 返回主菜单                                                │"
     echo "╰──────────────────────────────────────────────────────────────╯"
-    read -r -p "请选择 [0-4]: " choice || return 0
+    read_choice choice "请选择 [0-4]" "0" 1 2 3 4 || return 0
     case "$choice" in
       1) python3 "$tool" "$perf_file"; pause ;;
       2) python3 "$tool" "$perf_file" --recent; pause ;;
       3)
-        read -r -p "输入运行 ID（可从最近运行列表复制）: " run_id
-        [[ -n "$run_id" ]] && python3 "$tool" "$perf_file" --details "$run_id"
+        while true; do
+          read_validated run_id "输入运行 ID（可从最近运行列表复制）" "" input_run_id_allowed "运行 ID 只能包含字母、数字、点、下划线和短横线，且不能为空。" || break
+          python3 "$tool" "$perf_file" --details "$run_id" && break
+          err "未能读取该运行 ID，请重新输入，或输入 0 返回。"
+        done
         pause
         ;;
       4)
@@ -142,6 +156,21 @@ performance_monitor() {
       *) warn "无效选项。"; sleep 1 ;;
     esac
   done
+}
+
+input_run_id_allowed() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]]
+}
+
+uninstall_manager() {
+  require_root
+  local uninstall_script="$SCRIPT_DIR/vw-uninstall.sh" uninstall_status=0
+  [[ -f "$uninstall_script" ]] || uninstall_script=/usr/local/sbin/vw-uninstall.sh
+  [[ -f "$uninstall_script" ]] || { err "找不到卸载脚本，请先更新项目或同步后台脚本。"; return 1; }
+  bash "$uninstall_script" || uninstall_status=$?
+  if (( uninstall_status == 0 )); then exit 0; fi
+  (( uninstall_status == 2 )) && return 0
+  return "$uninstall_status"
 }
 
 show_logs() {

@@ -6,6 +6,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
@@ -135,6 +136,124 @@ class DAVHandler(http.server.BaseHTTPRequestHandler):
         self.send_content(204)
 
 
+@unittest.skipUnless(os.name == "posix", "wizard commit uses POSIX directory sync")
+class WizardConfigTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temporary.name)
+        self.config = self.directory / "backup.conf"
+        self.webdav = self.directory / "webdav.json"
+        self.config_stage = self.directory / ".vbm-wizard-config.fixture"
+        self.webdav_stage = self.directory / ".vbm-wizard-webdav.fixture"
+        self.config_stage.mkdir(mode=0o700)
+        self.webdav_stage.mkdir(mode=0o700)
+        self.staged_config = self.config_stage / "backup.conf"
+        self.staged_webdav = self.webdav_stage / "credentials.json"
+        for path, content in ((self.config, b"old backup configuration\n"), (self.webdav, b"old webdav credentials\n"),
+                              (self.staged_config, b"new backup configuration\n"), (self.staged_webdav, b"new webdav credentials\n")):
+            path.write_bytes(content)
+            path.chmod(0o600)
+        self.original_config = self.config.read_bytes()
+        self.original_webdav = self.webdav.read_bytes()
+        self.real_replace = os.replace
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def commit(self):
+        storage.commit_wizard_config(self.staged_config, self.config, self.staged_webdav, self.webdav)
+
+    def assert_originals(self):
+        self.assertEqual(self.config.read_bytes(), self.original_config)
+        self.assertEqual(self.webdav.read_bytes(), self.original_webdav)
+        self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.webdav.stat().st_mode), 0o600)
+
+    def test_commit_replaces_both_configs_with_private_files(self):
+        self.commit()
+        self.assertEqual(self.config.read_bytes(), b"new backup configuration\n")
+        self.assertEqual(self.webdav.read_bytes(), b"new webdav credentials\n")
+        self.assertEqual(stat.S_IMODE(self.config.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(self.webdav.stat().st_mode), 0o600)
+        self.assertFalse(self.staged_config.exists())
+        self.assertFalse(self.staged_webdav.exists())
+
+    def test_first_replace_failure_preserves_originals(self):
+        with patch.object(storage.os, "replace", side_effect=OSError("first write failed")):
+            with self.assertRaisesRegex(ValueError, "原备份配置和 WebDAV"):
+                self.commit()
+        self.assert_originals()
+
+    def test_second_replace_failure_restores_originals(self):
+        def replace(source, target):
+            if Path(source) == self.staged_webdav:
+                raise OSError("second write failed")
+            return self.real_replace(source, target)
+        with patch.object(storage.os, "replace", side_effect=replace):
+            with self.assertRaisesRegex(ValueError, "原备份配置和 WebDAV"):
+                self.commit()
+        self.assert_originals()
+
+    def test_post_replace_sync_failure_restores_originals(self):
+        real_fsync = os.fsync
+        sync_count = 0
+        def fsync(descriptor):
+            nonlocal sync_count
+            sync_count += 1
+            if sync_count == 3:
+                raise OSError("directory sync failed")
+            return real_fsync(descriptor)
+        with patch.object(storage.os, "fsync", side_effect=fsync):
+            with self.assertRaisesRegex(ValueError, "原备份配置和 WebDAV"):
+                self.commit()
+        self.assert_originals()
+
+    def test_failed_first_install_restores_absence(self):
+        self.config.unlink()
+        self.webdav.unlink()
+        def replace(source, target):
+            if Path(source) == self.staged_webdav:
+                raise OSError("second write failed")
+            return self.real_replace(source, target)
+        with patch.object(storage.os, "replace", side_effect=replace):
+            with self.assertRaisesRegex(ValueError, "原备份配置和 WebDAV"):
+                self.commit()
+        self.assertFalse(self.config.exists())
+        self.assertFalse(self.webdav.exists())
+
+    def test_successful_first_install_creates_both(self):
+        self.config.unlink()
+        self.webdav.unlink()
+        self.commit()
+        self.assertEqual(self.config.read_bytes(), b"new backup configuration\n")
+        self.assertEqual(self.webdav.read_bytes(), b"new webdav credentials\n")
+
+    def test_rollback_does_not_delete_a_concurrent_replacement(self):
+        outsider = self.directory / "other-writer"
+        outsider.write_bytes(b"concurrent writer\n")
+        outsider.chmod(0o600)
+        def replace(source, target):
+            if Path(source) == self.staged_webdav:
+                self.real_replace(outsider, self.config)
+                raise OSError("second write failed")
+            return self.real_replace(source, target)
+        with patch.object(storage.os, "replace", side_effect=replace):
+            with self.assertRaises(storage.WizardConfigRecoveryRequired):
+                self.commit()
+        self.assertEqual(self.config.read_bytes(), b"concurrent writer\n")
+        self.assertEqual(self.webdav.read_bytes(), self.original_webdav)
+        self.assertEqual((self.config_stage / "previous-config").read_bytes(), self.original_config)
+
+    def test_symlink_and_shared_config_paths_are_rejected(self):
+        self.webdav.unlink()
+        self.webdav.symlink_to(self.config)
+        with self.assertRaises(ValueError):
+            self.commit()
+        self.assertEqual(self.config.read_bytes(), self.original_config)
+        with self.assertRaises(ValueError):
+            storage.commit_wizard_config(self.staged_config, self.config, self.staged_webdav, self.config)
+
+
 class StorageTests(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -212,6 +331,7 @@ class StorageTests(unittest.TestCase):
     def test_signature_rejects_forged_content_and_unknown_signer(self):
         trust = self.directory / "first-signer"
         untrusted = self.directory / "second-signer"
+        public_keys = []
         for directory in (trust, untrusted):
             directory.mkdir(mode=0o700)
             key = directory / "backup"
@@ -219,7 +339,8 @@ class StorageTests(unittest.TestCase):
                 ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(key)],
                 check=True,
             )
-            public_key = key.with_suffix(".pub").read_text(encoding="ascii")
+            public_key = key.with_suffix(".pub").read_text(encoding="ascii").strip()
+            public_keys.append(public_key)
             (directory / "allowed_signers").write_bytes(
                 f"vbm-backup {public_key}".encode("ascii")
             )
@@ -227,19 +348,67 @@ class StorageTests(unittest.TestCase):
             with self.assertRaises(storage.MissingSignature):
                 storage.verify_signature(self.archive, trust)
             storage.sign_backup(self.archive, trust)
-            storage.verify_signature(self.archive, trust)
-            with self.assertRaisesRegex(ValueError, "验证失败"):
+            with patch.object(storage, "file_digest", wraps=storage.file_digest) as digest:
+                storage.verify_signature(self.archive, trust)
+                digest.assert_called_once_with(self.archive)
+            with self.assertRaises(storage.SignerTrustRequired):
                 storage.verify_signature(self.archive, untrusted)
+            with self.assertRaisesRegex(ValueError, "不能验证"):
+                storage.verify_signature_candidate(self.archive, public_keys[1])
             signature = Path(str(self.archive) + ".sha256.sig")
             original_signature = signature.read_bytes()
             signature.write_bytes(b"invalid signature")
-            with self.assertRaisesRegex(ValueError, "验证失败"):
-                storage.verify_signature(self.archive, trust)
+            for directory in (trust, untrusted, self.directory / "no-signers"):
+                with self.assertRaisesRegex(ValueError, "备份签名无效"):
+                    storage.verify_signature(self.archive, directory)
+            with self.assertRaisesRegex(ValueError, "不能验证"):
+                storage.verify_signature_candidate(self.archive, public_keys[0])
             signature.write_bytes(original_signature)
             make_pair(self.directory, NAME, PAYLOAD + b"changed")
             storage.verify_local(self.archive)
-            with self.assertRaisesRegex(ValueError, "验证失败"):
+            with self.assertRaisesRegex(ValueError, "备份签名无效"):
                 storage.verify_signature(self.archive, trust)
+
+    def test_candidate_signer_is_one_shot_and_never_changes_local_trust(self):
+        old_signing = self.directory / "old-signing"
+        local_signing = self.directory / "local-signing"
+        storage.initialize_signing(old_signing)
+        storage.initialize_signing(local_signing)
+        old_public_key = (old_signing / "backup.pub").read_text(encoding="ascii").strip()
+        local_public_key = (local_signing / "backup.pub").read_text(encoding="ascii").strip()
+        trust_files = ("backup", "backup.pub", "allowed_signers")
+        before = {name: (local_signing / name).read_bytes() for name in trust_files}
+        with patch.object(storage, "trusted_file", side_effect=lambda path, **kwargs: path.is_file()):
+            storage.sign_backup(self.archive, old_signing)
+            with self.assertRaises(storage.SignerTrustRequired):
+                storage.verify_signature(self.archive, local_signing)
+            absent_trust = self.directory / "no-signers"
+            with self.assertRaises(storage.SignerTrustRequired):
+                storage.verify_signature(self.archive, absent_trust)
+            with patch.object(storage, "file_digest", wraps=storage.file_digest) as digest:
+                old_fingerprint = storage.verify_signature_candidate(self.archive, f"vbm-backup {old_public_key}")
+                digest.assert_called_once_with(self.archive)
+            self.assertTrue(old_fingerprint.startswith("SHA256:"))
+            self.assertEqual(storage.verify_signature_candidate(self.archive, old_public_key), old_fingerprint)
+            for supplied in (local_public_key, old_public_key.replace("ssh-ed25519", "ssh-rsa", 1), "not-a-key"):
+                with self.assertRaises(ValueError):
+                    storage.verify_signature_candidate(self.archive, supplied)
+            signature = Path(str(self.archive) + ".sha256.sig")
+            signature.write_bytes(b"forged signature")
+            with self.assertRaisesRegex(ValueError, "不能验证"):
+                storage.verify_signature_candidate(self.archive, old_public_key)
+            checksum = Path(str(self.archive) + ".sha256")
+            checksum.write_text("0" * 64 + "  " + self.archive.name + "\n", encoding="ascii")
+            with self.assertRaisesRegex(ValueError, "SHA256 不匹配"):
+                storage.verify_signature_candidate(self.archive, old_public_key)
+            for name in ("pre-restore-20261122-131632.tar.gz.age", "vw-20261122-131633.tar.gz.age"):
+                new_archive = make_pair(self.directory, name)
+                storage.sign_backup(new_archive, local_signing)
+                storage.verify_signature(new_archive, local_signing)
+                with self.assertRaisesRegex(ValueError, "不能验证"):
+                    storage.verify_signature_candidate(new_archive, old_public_key)
+        self.assertFalse(absent_trust.exists())
+        self.assertEqual(before, {name: (local_signing / name).read_bytes() for name in trust_files})
 
     def test_checksum_must_bind_selected_archive(self):
         storage.verify_local(self.archive)

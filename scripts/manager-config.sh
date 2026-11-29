@@ -57,14 +57,137 @@ list_vaultwarden_containers() {
     choice=1
     info "只发现一个候选容器，默认选择它。"
   else
-    vw_perf_user_wait_begin
-    read -r -p "请输入要管理的容器编号: " choice
-    vw_perf_user_wait_end
-    [[ "$choice" =~ ^[0-9]+$ ]] && ((choice >= 1 && choice <= ${#matches[@]})) || { err "编号无效。"; return 1; }
+    while true; do
+      wizard_read choice "请输入要管理的容器编号" "" || return 2
+      if [[ "$choice" =~ ^[1-9][0-9]{0,5}$ ]] && ((10#$choice <= ${#matches[@]})); then break; fi
+      err "编号无效，请在当前步骤重新输入。"
+    done
   fi
   IFS='|' read -r DETECTED_CONTAINER DETECTED_IMAGE DETECTED_STATUS <<< "${matches[$((choice-1))]}"
   export DETECTED_CONTAINER DETECTED_IMAGE DETECTED_STATUS
   ok "已选择容器：$DETECTED_CONTAINER"
+}
+
+wizard_read() {
+  local destination="$1" prompt="$2" fallback="${3:-}" wizard_input="" read_status=0
+  WIZARD_INPUT_CANCELLED=false
+  vw_perf_user_wait_begin
+  read -r -p "$prompt [$fallback]（输入 0 取消）: " wizard_input || read_status=$?
+  vw_perf_user_wait_end
+  if ((read_status != 0)) || [[ "${wizard_input,,}" == q || "$wizard_input" == 0 || "$wizard_input" == 00 ]]; then
+    WIZARD_INPUT_CANCELLED=true
+    warn "已取消配置，未保存新的备份配置。" >&2
+    return 2
+  fi
+  printf -v "$destination" '%s' "${wizard_input:-$fallback}"
+}
+
+wizard_confirm() {
+  local prompt="$1" wizard_answer
+  while true; do
+    wizard_read wizard_answer "$prompt（yes 确认 / no 取消）" "no" || return 2
+    case "${wizard_answer,,}" in
+      yes) return 0 ;;
+      no|n) return 1 ;;
+      *) err "请输入 yes 或 no；当前步骤保留。" ;;
+    esac
+  done
+}
+
+wizard_path_allowed() {
+  local proposed="$1" kind="${2:-directory}" canonical protected protected_canonical
+  [[ "$proposed" == /* && "$proposed" != *$'\n'* && "$proposed" != *$'\r'* && ! -L "$proposed" ]] || {
+    err "请使用绝对路径，且路径不能是符号链接：$proposed"; return 1;
+  }
+  canonical=$(readlink -m -- "$proposed") || return 1
+  case "$canonical" in
+    /|/var|/var/lib|/var/lib/docker|/var/backups|/opt|/root|/root/.ssh|/home|/etc|/usr|/tmp|/var/tmp|/run|/run/lock|/dev|/proc|/sys|/boot|/usr/*|/etc/*|/dev/*|/proc/*|/sys/*|/boot/*|/run/*)
+      err "路径过于宽泛或属于系统目录：$canonical"; return 1 ;;
+  esac
+  if [[ "$kind" == file ]]; then
+    [[ ! -e "$proposed" || -f "$proposed" ]] || { err "私钥路径已被非普通文件占用：$proposed"; return 1; }
+    [[ ! -f "$proposed" || "$(stat -c '%h' -- "$proposed")" == 1 ]] || { err "不能替换硬链接文件：$proposed"; return 1; }
+  else
+    [[ ! -e "$proposed" || -d "$proposed" ]] || { err "目录路径已被文件占用：$proposed"; return 1; }
+  fi
+  for protected in "${DETECTED_DATA_DIR:-}" "${DATA_DIR:-}" "${SCRIPT_DIR:+$(dirname -- "$SCRIPT_DIR")}" "${VBM_PROJECT_ROOT:-/opt/vaultwarden-backup-manager}" "${CONFIG_FILE:-}" "${WEBDAV_CONFIG_FILE:-}" "${BACKUP_SIGNING_DIR:-}"; do
+    [[ -n "$protected" ]] || continue
+    protected_canonical=$(readlink -m -- "$protected") || return 1
+    if paths_overlap "$canonical" "$protected_canonical"; then
+      err "路径与数据、源码或受保护配置重叠：$canonical"; return 1
+    fi
+  done
+}
+
+wizard_create_age_key() {
+  local identity_path="$1" temporary age_key_output confirmation protected
+  wizard_path_allowed "$identity_path" file || return 1
+  for protected in "${GITHUB_SSH_KEY:-}" "${ssh_key:-}" "${BACKUP_DIR:-}" "${backup_dir:-}" "${REPO_DIR:-}" "${repo_dir:-}"; do
+    [[ -n "$protected" ]] || continue
+    if paths_overlap "$(readlink -m -- "$identity_path")" "$(readlink -m -- "$protected")"; then
+      err "age 私钥不能覆盖 SSH 密钥或位于备份/Git 工作目录中。"; return 1
+    fi
+  done
+  if [[ -e "$identity_path" ]]; then
+    for confirmation in 1 2 3; do
+      warn "第 $confirmation/3 次确认：当前存在 age 私钥 $identity_path。替换后，旧备份仍必须使用旧私钥才能恢复。"
+      wizard_confirm "确认已离线保存并验证旧私钥，仍要替换该文件？" || return 2
+    done
+  fi
+  mkdir -p -- "$(dirname -- "$identity_path")" || return 1
+  temporary=$(mktemp -d "$(dirname -- "$identity_path")/.vbm-age.XXXXXX") || return 1
+  if ! age-keygen -o "$temporary/identity" || ! age_key_output=$(age-keygen -y "$temporary/identity") ||
+      ! chmod 600 "$temporary/identity" || ! vw_atomic_replace "$temporary/identity" "$identity_path"; then
+    rm -f -- "$temporary/identity"; rmdir -- "$temporary" 2>/dev/null || true
+    err "age 密钥生成或保存失败，未主动删除原私钥。"
+    return 1
+  fi
+  rmdir -- "$temporary" || return 1
+  AGE_CREATED_RECIPIENT="$age_key_output"
+}
+
+wizard_age_configuration() {
+  local age_choice saved_status
+  while true; do
+    wizard_read age_choice "已有 age 公钥请输入 y；创建新密钥请输入 n" "y" || return 1
+    case "${age_choice,,}" in
+      y)
+        while true; do
+          wizard_read age_recipient "请输入 age 公钥（age1 开头，不是私钥或文件路径）" "${AGE_RECIPIENT:-}" || return 1
+          if [[ "$age_recipient" == age1* ]] && printf '' | age -r "$age_recipient" -o /dev/null 2>/dev/null; then break; fi
+          err "age 公钥无效，请在当前步骤重新输入完整的 age1 公钥。"
+        done
+        while true; do
+          wizard_read identity_default "恢复时私钥文件默认路径（可之后重新输入）" "${AGE_IDENTITY_DEFAULT:-/root/vw-age-identity.txt}" || return 1
+          wizard_path_allowed "$identity_default" file && break
+        done
+        return 0
+        ;;
+      n)
+        while true; do
+          wizard_read identity_default "新 age 私钥文件保存路径" "${AGE_IDENTITY_DEFAULT:-/root/vw-age-identity.txt}" || return 1
+          saved_status=0
+          wizard_create_age_key "$identity_default" || saved_status=$?
+          if ((saved_status == 2)); then
+            [[ "${WIZARD_INPUT_CANCELLED:-false}" != true ]] || return 1
+            break
+          fi
+          ((saved_status == 0)) || continue
+          age_recipient="$AGE_CREATED_RECIPIENT"
+          ok "已生成 age 密钥对。请将私钥复制到至少两份离线安全位置，并用 age-keygen -y 验证公钥一致。"
+          printf '公钥：%s\n私钥文件位置：%s\n' "$age_recipient" "$identity_default"
+          while true; do
+            saved_status=0
+            wizard_confirm "是否已将新私钥离线保存并验证？" || saved_status=$?
+            ((saved_status != 2)) || return 1
+            ((saved_status != 0)) || return 0
+            warn "请先保存离线副本；当前配置步骤保留，不会再次生成密钥。"
+          done
+        done
+        ;;
+      *) err "请输入 y 或 n；当前步骤保留。" ;;
+    esac
+  done
 }
 
 inspect_data_mount() {
@@ -186,99 +309,105 @@ write_config() {
   return "$rc"
 }
 
-configure_wizard() {
+wizard_github_configuration() {
+  local setup_status
+  while true; do
+    wizard_read github_repo "GitHub Private 备份仓库 SSH 地址（git@github.com:用户名/仓库名.git）" "$github_repo" || return 1
+    [[ "$github_repo" =~ ^git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$ ]] && break
+    err "仓库地址格式不正确，请在当前步骤重新输入。"
+  done
+  while true; do
+    wizard_read branch "GitHub 分支名" "$branch" || return 1
+    git check-ref-format --branch "$branch" >/dev/null 2>&1 && break
+    err "Git 分支名不合法，请在当前步骤重新输入。"
+  done
+  while true; do
+    wizard_read ssh_key "GitHub SSH 私钥路径" "$ssh_key" || return 1
+    setup_status=0
+    setup_github_ssh "$ssh_key" || setup_status=$?
+    ((setup_status != 2)) || return 1
+    ((setup_status != 0)) || break
+    err "SSH 配置未通过，请在当前步骤重新选择私钥路径。"
+  done
+  while true; do
+    wizard_read repo_dir "GitHub 本地工作目录" "${repo_dir:-/opt/vw-github-repo}" || return 1
+    github_worktree_path_allowed "$repo_dir" && break
+  done
+}
+
+configure_wizard() (
   require_docker || return 1
+  mkdir -p -- "$(dirname -- "$BACKUP_LOCK_FILE")" || return 1
+  exec 7>"$BACKUP_LOCK_FILE" || return 1
+  flock -n 7 || { err "备份、恢复或其他配置操作正在运行，请稍后重试。"; return 1; }
+  local webdav_stage_dir="" config_stage_dir="" preserve_staging=false
+  trap 'if [[ "$preserve_staging" != true ]]; then [[ -z "$webdav_stage_dir" ]] || find "$webdav_stage_dir" -xdev -depth -delete; [[ -z "$config_stage_dir" ]] || find "$config_stage_dir" -xdev -depth -delete; fi' EXIT
   if [[ -f "$CONFIG_FILE" ]]; then load_config || return 1; fi
-  BACKUP_TARGET=$(read_default "自动备份目标（github / webdav）" "${BACKUP_TARGET:-github}")
-  [[ "$BACKUP_TARGET" == github || "$BACKUP_TARGET" == webdav ]] || { err "请选择 github 或 webdav。"; return 1; }
+  echo "本向导可首次配置或修改已有配置；填错会留在当前步骤，输入 0 取消。"
+  while true; do
+    wizard_read BACKUP_TARGET "自动备份目标（github / webdav）" "${BACKUP_TARGET:-github}" || return 1
+    [[ "$BACKUP_TARGET" == github || "$BACKUP_TARGET" == webdav ]] && break
+    err "请选择 github 或 webdav；当前步骤保留。"
+  done
   PRIMARY_TARGET="$BACKUP_TARGET"
+  if [[ "${SECONDARY_TARGET:-none}" == "$PRIMARY_TARGET" ]]; then SECONDARY_TARGET=none; fi
   install_dependencies "$BACKUP_TARGET" || return 1
   echo
   echo "========== 第 1 步：检测 Vaultwarden 容器 =========="
-  list_vaultwarden_containers || return 1
-  inspect_data_mount "$DETECTED_CONTAINER" || return 1
+  while true; do
+    list_vaultwarden_containers || return 1
+    inspect_data_mount "$DETECTED_CONTAINER" && break
+    wizard_confirm "所选容器数据挂载不符合要求，是否重新选择容器？" || return 1
+  done
 
   echo
   echo "========== 第 2 步：配置备份目标 =========="
   local github_repo="${GITHUB_REPO:-}" branch="${GITHUB_BRANCH:-main}" ssh_key="${GITHUB_SSH_KEY:-/root/.ssh/vw_github_backup}" age_recipient identity_default backup_dir repo_dir="${REPO_DIR:-}" retention max_mib
   if [[ "$BACKUP_TARGET" == github ]]; then
-  read -r -p "GitHub 专用 Private 备份仓库 SSH 地址（git@github.com:用户名/vaultwarden-backup.git）: " github_repo
-  [[ "$github_repo" =~ ^git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$ ]] || { err "仓库地址格式不正确。请使用 git@github.com:用户名/仓库名.git"; return 1; }
-  branch=$(read_default "GitHub 分支名" "$branch")
-  if ! git check-ref-format --branch "$branch" >/dev/null 2>&1; then
-    err "Git 分支名不合法：$branch"
-    return 1
-  fi
-  ssh_key=$(read_default "GitHub SSH 私钥路径" "$ssh_key")
-  repo_dir=$(read_default "GitHub 本地仓库目录" "${repo_dir:-/opt/vw-github-repo}")
-  setup_github_ssh "$ssh_key" || return 1
+    wizard_github_configuration || return 1
   else
-    configure_webdav || return 1
+    [[ ! -L "$WEBDAV_CONFIG_FILE" ]] || { err "WebDAV 配置不能是符号链接：$WEBDAV_CONFIG_FILE"; return 1; }
+    webdav_stage_dir=$(mktemp -d "$(dirname -- "$WEBDAV_CONFIG_FILE")/.vbm-wizard-webdav.XXXXXX") || return 1
+    configure_webdav wizard-locked "$webdav_stage_dir/credentials.json" || return 1
   fi
 
   echo
   echo "========== 第 3 步：配置 age 加密公钥 =========="
   echo "你可以使用以前生成的公钥，或者创建一套新的 age 密钥。若是恢复旧备份/迁移 VPS，必须使用原来的 age 公钥和对应私钥，不能新建替代。"
-  local age_choice
-  read -r -p "是否已经有原来的 age 公钥？输入 y 使用已有公钥，输入 n 新建密钥 [y/n]: " age_choice
-  case "${age_choice,,}" in
-    y)
-      read -r -p "请输入原来的 age 公钥（age1...）: " age_recipient
-      [[ "$age_recipient" =~ ^age1[[:alnum:]]+$ ]] || { err "公钥格式看起来不正确。"; return 1; }
-      identity_default=$(read_default "恢复时私钥文件默认路径（可之后重新输入）" "/root/vw-age-identity.txt")
-      ;;
-    n)
-      identity_default=$(read_default "新 age 私钥文件保存路径" "/root/vw-age-identity.txt")
-      if [[ -e "$identity_default" ]]; then
-        err "文件已存在，为防止覆盖旧私钥，取消生成：$identity_default"
-        return 1
-      fi
-      mkdir -p "$(dirname -- "$identity_default")"
-      if ! age-keygen -o "$identity_default"; then err "age 密钥生成失败。"; return 1; fi
-      chmod 600 "$identity_default"
-      age_recipient=$(age-keygen -y "$identity_default") || { err "无法读取刚生成的 age 私钥。"; return 1; }
-      echo
-      ok "已生成 age 密钥对。请立即将完整私钥文件复制到至少两份离线安全位置，并在离线设备上用 age-keygen -y 验证公钥一致。"
-      echo "公钥（可放入服务器配置）：$age_recipient"
-      echo "私钥文件位置：$identity_default"
-      if ! confirm_yes "你是否已将私钥离线保存并验证？（私钥丢失会导致备份无法恢复）"; then
-        warn "配置暂不完成。先安全保存私钥，再重新运行本向导并选择已有公钥。"
-        return 1
-      fi
-      ;;
-    *) err "请输入 y 或 n。"; return 1 ;;
-  esac
+  wizard_age_configuration || return 1
 
   echo
   echo "========== 第 4 步：设置本地目录与保留策略 =========="
-  backup_dir=$(read_default "本地加密备份目录" "${BACKUP_DIR:-/var/backups/vaultwarden}")
-  retention=$(read_default "本地备份文件保留天数（WebDAV 由服务端管理远端保留）" "${RETENTION_DAYS:-30}")
-  max_mib=$(read_default "GitHub 单文件大小上限 MiB" "${MAX_FILE_MIB:-90}")
-  [[ "$retention" =~ ^[0-9]+$ ]] && ((retention >= 1)) || { err "保留天数必须是正整数。"; return 1; }
-  [[ "$max_mib" =~ ^[0-9]+$ ]] && ((max_mib >= 1 && max_mib <= 95)) || { err "文件限制必须为 1 到 95 MiB。"; return 1; }
-  local data_canon backup_canon repo_canon
-  data_canon=$(readlink -f -- "$DETECTED_DATA_DIR")
-  backup_canon=$(readlink -m -- "$backup_dir")
-  if [[ "$BACKUP_TARGET" == github ]]; then repo_canon=$(readlink -m -- "$repo_dir"); fi
-  local -a candidate_dirs=("$backup_canon")
-  if [[ "$BACKUP_TARGET" == github ]]; then candidate_dirs+=("$repo_canon"); fi
-  for candidate_dir in "${candidate_dirs[@]}"; do
-    case "$candidate_dir" in
-      /|/var|/var/lib|/var/lib/docker|/opt|/root|/home|/etc|/usr)
-        err "备份目录或 Git 工作目录过于宽泛：$candidate_dir。请选择专用子目录。"
-        return 1
-        ;;
-    esac
+  local backup_canon protected protected_canonical input_status repair_choice
+  while true; do
+    wizard_read backup_dir "本地加密备份目录" "${BACKUP_DIR:-/var/backups/vaultwarden}" || return 1
+    wizard_path_allowed "$backup_dir" directory || continue
+    backup_canon=$(readlink -m -- "$backup_dir") || continue
+    input_status=0
+    for protected in "$identity_default" "$ssh_key"; do
+      [[ -n "$protected" ]] || continue
+      protected_canonical=$(readlink -m -- "$protected") || { input_status=1; break; }
+      if paths_overlap "$backup_canon" "$protected_canonical"; then err "本地备份目录不能包含密钥文件。"; input_status=1; break; fi
+    done
+    ((input_status == 0)) || continue
+    if [[ "$BACKUP_TARGET" == github ]] && paths_overlap "$backup_canon" "$(readlink -m -- "$repo_dir")"; then
+      err "本地备份目录和 Git 工作目录必须相互独立。"; continue
+    fi
+    mkdir -p -- "$backup_dir" && chmod 700 "$backup_dir" && break
+    err "无法创建本地备份目录，请重新输入。"
   done
-  if paths_overlap "$data_canon" "$backup_canon" || { [[ "$BACKUP_TARGET" == github ]] && paths_overlap "$data_canon" "$repo_canon"; }; then
-    err "本地备份目录/Git 工作目录不能与 Vaultwarden 数据目录相同、互相嵌套或覆盖。请重新选择独立目录。"
-    return 1
-  fi
-  if [[ "$BACKUP_TARGET" == github ]] && paths_overlap "$backup_canon" "$repo_canon"; then
-    err "本地加密备份目录和 Git 工作目录必须相互独立。请重新选择目录。"
-    return 1
-  fi
+  while true; do
+    wizard_read retention "本地备份文件保留天数" "${RETENTION_DAYS:-30}" || return 1
+    [[ "$retention" =~ ^[1-9][0-9]{0,8}$ ]] && break
+    err "保留天数必须是正整数，请重新输入。"
+  done
+  while true; do
+    wizard_read max_mib "GitHub 单文件大小上限 MiB" "${MAX_FILE_MIB:-90}" || return 1
+    [[ "$max_mib" =~ ^[1-9][0-9]?$ ]] && ((10#$max_mib <= 95)) && break
+    err "文件限制必须为 1 到 95 MiB，请重新输入。"
+  done
 
+  while true; do
   echo
   echo "========== 配置摘要 =========="
   printf '容器名称：%s\n镜像：%s\n容器状态：%s\n主机数据目录：%s\n备份目标：%s\nage 公钥：%s\n本地备份目录：%s\n保留天数：%s\n' \
@@ -286,13 +415,74 @@ configure_wizard() {
   if [[ "$BACKUP_TARGET" == github ]]; then
     printf 'GitHub 仓库：%s\n分支：%s\nSSH 私钥：%s\nGit 工作目录：%s\n' "$github_repo" "$branch" "$ssh_key" "$repo_dir"
   fi
-  confirm_yes_upper "请确认上述容器和数据目录都是正确的。脚本后续只会操作所显示的 Vaultwarden 容器与 /data 数据目录。" || { warn "已取消。"; return 1; }
+    wizard_confirm "确认上述配置正确并保存？" || return 1
+    if [[ "$BACKUP_TARGET" != github ]]; then break; fi
+    input_status=0
+    init_or_clone_backup_repo "$github_repo" "$branch" "$repo_dir" "$ssh_key" || input_status=$?
+    ((input_status != 0)) || break
+    if ((input_status == 2)); then
+      [[ "${WIZARD_INPUT_CANCELLED:-false}" != true ]] || return 1
+      while true; do
+        wizard_read repo_dir "保留原目录，请填写另一个 GitHub 本地工作目录" "$repo_dir" || return 1
+        github_worktree_path_allowed "$repo_dir" && break
+      done
+      continue
+    fi
+    while true; do
+      wizard_read repair_choice "连接未完成：1 修改仓库地址；2 修改分支；3 修改 SSH 路径；4 修改工作目录；5 重试" "5" || return 1
+      case "$repair_choice" in
+        1)
+          while true; do
+            wizard_read github_repo "GitHub Private 备份仓库 SSH 地址" "$github_repo" || return 1
+            [[ "$github_repo" =~ ^git@github\.com:[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+\.git$ ]] && break
+            err "仓库地址格式不正确。"
+          done
+          break ;;
+        2)
+          while true; do
+            wizard_read branch "GitHub 分支名" "$branch" || return 1
+            git check-ref-format --branch "$branch" >/dev/null 2>&1 && break
+            err "Git 分支名不合法。"
+          done
+          break ;;
+        3)
+          while true; do
+            wizard_read ssh_key "GitHub SSH 私钥路径" "$ssh_key" || return 1
+            input_status=0; setup_github_ssh "$ssh_key" || input_status=$?
+            ((input_status != 2)) || return 1
+            ((input_status != 0)) || break
+          done
+          break ;;
+        4)
+          while true; do
+            wizard_read repo_dir "GitHub 本地工作目录" "$repo_dir" || return 1
+            github_worktree_path_allowed "$repo_dir" && break
+          done
+          break ;;
+        5) break ;;
+        *) err "请输入 1 到 5，或 0 取消；当前步骤保留。" ;;
+      esac
+    done
+  done
 
-  write_config "$DETECTED_CONTAINER" "$DETECTED_DATA_DIR" "$age_recipient" "$github_repo" "$branch" "$ssh_key" "$backup_dir" "$repo_dir" "$retention" "$max_mib" "$identity_default" || return 1
-  mkdir -p "$backup_dir"
-  chmod 700 "$backup_dir"
-  if [[ "$BACKUP_TARGET" == github ]]; then
-    init_or_clone_backup_repo "$github_repo" "$branch" "$repo_dir" "$ssh_key" || return 1
+  if [[ -n "$webdav_stage_dir" ]]; then
+    config_stage_dir=$(mktemp -d "$(dirname -- "$CONFIG_FILE")/.vbm-wizard-config.XXXXXX") || return 1
+    CONFIG_FILE="$config_stage_dir/backup.conf" write_config "$DETECTED_CONTAINER" "$DETECTED_DATA_DIR" "$age_recipient" "$github_repo" "$branch" "$ssh_key" "$backup_dir" "$repo_dir" "$retention" "$max_mib" "$identity_default" || return 1
+    local config_lock commit_status=0
+    config_lock=$(vw_config_lock_path) || return 1
+    (
+      flock -w 30 9 || { err "等待配置文件写锁超时：$config_lock"; exit 1; }
+      python3 "$STORAGE_TOOL" --config "$WEBDAV_CONFIG_FILE" commit-wizard-config "$config_stage_dir/backup.conf" "$CONFIG_FILE" "$webdav_stage_dir/credentials.json"
+    ) 9>"$config_lock" || commit_status=$?
+    if ((commit_status != 0)); then
+      if ((commit_status == 5)); then
+        preserve_staging=true
+        err "配置恢复遇到冲突；已保留排障副本：$config_stage_dir 和 $webdav_stage_dir。请检查后再执行备份。"
+      fi
+      return 1
+    fi
+  else
+    write_config "$DETECTED_CONTAINER" "$DETECTED_DATA_DIR" "$age_recipient" "$github_repo" "$branch" "$ssh_key" "$backup_dir" "$repo_dir" "$retention" "$max_mib" "$identity_default" || return 1
   fi
 
   install_helper_scripts || { err "后台脚本安装失败。"; return 1; }
@@ -306,7 +496,7 @@ configure_wizard() {
   fi
   warn "请先用 [02] 完成备份测试，再用 [14] 安装自动备份。当前定时目标为 $BACKUP_TARGET。"
   pause
-}
+)
 
 configure_backup_signing() {
   local deploy_key="$1"
@@ -322,19 +512,46 @@ configure_backup_signing() {
 }
 
 accept_backup_signature() {
-  local file="$1" response signature_status=0
+  local file="$1" response signature_status=0 candidate fingerprint
   ALLOW_UNSIGNED=0
+  VW_TRUSTED_SIGNER=''
   python3 "$STORAGE_TOOL" verify-signature "$file" || signature_status=$?
   case "$signature_status" in
     0) return 0 ;;
     3)
       warn "此备份没有签名。只有确认来源可信的旧备份才能继续。"
-      response=$(read_default "输入 UNSIGNED 继续" "")
-      [[ "$response" == UNSIGNED ]] || return 2
-      ALLOW_UNSIGNED=1
+      while true; do
+        response=$(read_default "输入 UNSIGNED 继续（0 返回）" "") || return 2
+        case "$response" in
+          UNSIGNED) ALLOW_UNSIGNED=1; return 0 ;;
+          0|00|q|Q) return 2 ;;
+          *) err "输入不匹配，请输入 UNSIGNED 确认，或输入 0 返回。" ;;
+        esac
+      done
+      ;;
+    4)
+      while true; do
+        read_validated candidate "输入备份签名公钥（OpenSSH 公钥行或 vbm-backup allowed_signers 行；0 返回）" "" input_signer_entry_allowed "公钥无效，请核对后重新输入。" || return 2
+        fingerprint=$(printf '%s\n' "$candidate" | python3 "$STORAGE_TOOL" verify-signature-candidate "$file") || {
+          err "该公钥没有验证通过所选备份，未保存。请重新输入可信公钥，或输入 0 返回。"
+          continue
+        }
+        printf '候选签名者 SHA256 指纹：%s\n' "$fingerprint"
+        warn "请通过旧 VPS、离线记录或其他可信渠道核对该指纹；该公钥仅用于本次操作，不会保存或追加 allowed_signers。"
+        read_choice response "确认该公钥来源可信，并仅用于本次操作？yes/no" "no" yes no || return 2
+        if [[ "$response" == yes ]]; then
+          VW_TRUSTED_SIGNER="$candidate"
+          return 0
+        fi
+        warn "未确认信任；请重新提供正确的公钥，或输入 0 返回。"
+      done
       ;;
     *) return 1 ;;
   esac
+}
+
+input_signer_entry_allowed() {
+  [[ -n "$1" && "$1" != *$'\n'* && "$1" != *$'\r'* && "${#1}" -le 8192 ]]
 }
 
 show_backup_locations() {

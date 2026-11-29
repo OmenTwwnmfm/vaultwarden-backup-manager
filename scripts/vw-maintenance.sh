@@ -29,8 +29,14 @@ check_for_project_updates() {
   git -C "$project_root" merge-base --is-ancestor "$current_commit" "$target_commit" || { warn "更新需要快进，当前提交不在目标版本历史中。"; return 1; }
   printf '当前 v%s，远端 main 版本 v%s\n' "$VERSION" "$remote_version"
   git -C "$project_root" show "$target_commit:CHANGELOG.md" | sed -n '1,16p' || return 1
-  read -r -p "输入 yes 更新并同步脚本: " answer || return 0
-  [[ "${answer,,}" == yes ]] || return 0
+  while true; do
+    read -r -p "输入 yes 更新并同步脚本（no 或 0 返回）: " answer || return 0
+    case "${answer,,}" in
+      yes) break ;;
+      no|n|0|00|q) return 0 ;;
+      *) err "请输入 yes 确认更新，或输入 no / 0 返回；当前步骤保留。" ;;
+    esac
+  done
   git -C "$project_root" merge --ff-only "$target_commit" || return 1
   install_helper_scripts || warn "请使用菜单 [22] 重试同步后台脚本。"
   exec env VBM_SKIP_UPDATE_CHECK=1 VBM_PROJECT_ROOT="$project_root" bash "$project_root/run.sh"
@@ -115,6 +121,7 @@ warn_if_helpers_stale() {
   check_helper "$SCRIPT_DIR/vw-diagnose.sh" /usr/local/sbin/vw-diagnose.sh
   check_helper "$SCRIPT_DIR/vw-performance.py" /usr/local/libexec/vw-performance.py
   check_helper "$SCRIPT_DIR/vw-manager.sh" "$MANAGER_SCRIPT"
+  check_helper "$SCRIPT_DIR/vw-uninstall.sh" /usr/local/sbin/vw-uninstall.sh
   for module in ${MANAGER_MODULES[@]+"${MANAGER_MODULES[@]}"}; do
     check_helper "$SCRIPT_DIR/$module" "/usr/local/libexec/$module"
   done
