@@ -27,6 +27,7 @@ case "${1:-}" in
       *'.Config.Image'*) printf 'vaultwarden/server:test\n' ;;
       *'.State.Status'*) cat "$VW_TEST_STATE" ;;
       *'.State.Health'*) printf 'healthy\n' ;;
+      *'json .Mounts'*) printf '%s\n' "$VW_TEST_MOUNTS" ;;
       *'.Mounts'*) printf '%s\n' "$VW_TEST_DATA" ;;
       *) echo "unexpected inspect template: $format" >&2; exit 2 ;;
     esac
@@ -44,6 +45,7 @@ chmod +x "$TMP/bin/docker"
 PATH="$TMP/bin:$PATH"
 export PATH
 export VW_TEST_STATE="$TMP/state" VW_TEST_COUNT="$TMP/count" VW_TEST_DATA="$TMP/data"
+export VW_TEST_MOUNTS="[{\"Type\":\"bind\",\"Source\":\"$TMP/data\",\"Destination\":\"/data\"}]"
 # shellcheck disable=SC1091
 source "$ROOT/scripts/vw-common.sh"
 
@@ -55,6 +57,18 @@ vw_ensure_target_stopped old-container "$TMP/data" 1
 printf 'paused\n' > "$VW_TEST_STATE"
 vw_ensure_target_stopped container1 "$TMP/data" 1
 [[ "$(cat "$VW_TEST_STATE")" == exited ]]
+
+printf 'running\n' > "$VW_TEST_STATE"
+nested_mounts="${VW_TEST_MOUNTS%]}, {\"Destination\":\"/data/attachments\"}]"
+if VW_TEST_MOUNTS="$nested_mounts" vw_ensure_target_stopped container1 "$TMP/data" 1; then
+  echo "FAIL: nested mount was accepted" >&2
+  exit 1
+fi
+if VW_TEST_MOUNTS='[]' vw_ensure_target_stopped container1 "$TMP/data" 1; then
+  echo "FAIL: missing /data mount was accepted" >&2
+  exit 1
+fi
+[[ "$(cat "$VW_TEST_STATE")" == running && "$VW_CONTAINER_STOPPED_BY_HELPER" == 0 ]]
 
 printf 'unknown\n' > "$VW_TEST_STATE"
 if vw_ensure_target_stopped container1 "$TMP/data" 1; then
@@ -69,4 +83,4 @@ if vw_ensure_target_stopped container1 "$TMP/data" 1; then
   exit 1
 fi
 
-echo "PASS: stop guard handles restarting/paused states and rejects unknown or ambiguous targets"
+echo "PASS: stop guard handles restarting/paused states and rejects unknown, ambiguous, or nested mounts"

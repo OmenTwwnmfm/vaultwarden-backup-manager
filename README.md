@@ -10,7 +10,7 @@
 ![Deploy](https://img.shields.io/badge/deploy-1Panel%20%7C%20Compose%20%7C%20Docker-1677ff)
 ![Encryption](https://img.shields.io/badge/encryption-age-16a34a)
 ![Scheduler](https://img.shields.io/badge/scheduler-systemd-6d28d9)
-[![Version](https://img.shields.io/badge/version-1.6.6-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.6.6)
+[![Version](https://img.shields.io/badge/version-1.6.7-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.6.7)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Tests](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/actions/workflows/ci.yml/badge.svg)
 
@@ -28,11 +28,13 @@
 
 > **源码仓库与备份存储必须分离。** 本仓库仅放项目代码和文档。GitHub 备份目标须使用独立 Private 仓库，WebDAV 须使用专用目录。不要把数据库、附件、age 私钥、SSH 私钥、WebDAV 凭据、真实配置或其他秘密提交到源码仓库。
 
-**当前版本：[`v1.6.6`](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.6.6)。** 配置和选择步骤支持原地重试及 `0` 返回；`[01]` 可修改已有配置；`[24]` 可按类别卸载。恢复旧签名备份时，可核对指纹后临时信任旧公钥，不更换本机签名密钥。升级步骤和真机验证范围见 [更新日志](CHANGELOG.md#v166---配置重试旧备份恢复与按类别卸载2026-11-29)及[支持矩阵](docs/支持矩阵.md#v166-真机功能复测2026-11-29)。
+**当前版本：[`v1.6.7`](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.6.7)。** 加强数据挂载检查、中断恢复、明文暂存与 GitHub 补传；当前快照优先上传。升级后运行 `[22]` 同步后台脚本，在线备份和正式恢复须有足够的 `/dev/shm` tmpfs 空间。详见[更新日志](CHANGELOG.md)和[生产验收记录](docs/生产验收-2026-12-03.md)。
 
 ## 主菜单预览
 
 ![Vaultwarden Backup Manager v1.6.6 主菜单截图](docs/images/vbm-main-menu.png)
+
+上图为 v1.6.6 的菜单布局参考。
 
 ## 先跑起来（3 分钟）
 
@@ -61,7 +63,7 @@ sudo bash ./run.sh
 - 恢复前的回滚快照与后续新备份均由本机现有签名密钥签名。恢复不会更换该密钥，也不会自动触发新的常规备份。
 - `[03]` 显示密钥和可信签名者名单的路径及文件状态。各文件的保存方式及三种恢复来源所需文件见[备份签名与迁移](docs/完整使用手册.md#备份签名与迁移)。
 - 本地自动清理前核对远端副本。菜单 `[10]` 删除 GitHub 文件后保留本地备份，可用 `[11]` 单独清理。
-- `PRIMARY_TARGET` 和可选的 `SECONDARY_TARGET` 共用一次快照。上传失败的目标进入待补传队列，下一次运行会尝试补传。
+- `PRIMARY_TARGET` 和可选的 `SECONDARY_TARGET` 共用一次快照。先上传本次快照，再补传历史积压；本次上传失败的目标留队，下一次运行重试。
 - `vbm status` 显示快照、远端核验和演练记录。菜单 `[23]` 跟踪源码仓库的 `main` 分支。
 - 菜单 `[24]` 或 `vbm uninstall` 按类别卸载；删除前分别说明用途，每类一次确认即可删除该类全部文件，其他类别可选择保留以便重装复用。Vaultwarden 容器、`/data` 和远端仓库始终不由卸载处理。
 
@@ -112,9 +114,11 @@ WebDAV 使用已有 age 公钥加密完整 `/data` 和部署清单。备份只�
 
 - **自动发现容器**：每次备份重新扫描 Docker，不依赖 1Panel 或 compose 生成的固定容器名后缀。
 - **数据路径身份保护**：以已确认的 `/data` 主机挂载路径作为实例身份；如果路径消失、改变或出现多个候选实例，安全停止而不是猜测。
+- **挂载完整性**：要求唯一 `/data` bind mount 或命名卷；发现容器内子挂载或宿主机数据目录内子挂载时停止操作，避免漏备份和覆盖其他卷。
 - **一致性快照**：备份窗口内短暂停止 Vaultwarden，打包整个 `/data`，包括 SQLite 数据库及其 WAL/SHM 文件（如存在）、附件、Send 文件、配置、RSA 密钥等；加密归档创建后立即尝试重启服务，网络上传在服务恢复后进行。
 - **SQLite 检查**：备份停止容器后执行 `PRAGMA quick_check`；恢复必须安装 `sqlite3` 并在覆盖生产数据前再次通过完整性检查。
 - **age 公钥加密**：服务器日常备份只需 age 公钥；age 私钥建议离线保存，不需要长期放在 VPS。
+- **明文暂存**：在线模式的 SQLite 副本及正式恢复的解密暂存使用 `/dev/shm` tmpfs。空间不足时停止；在线备份可改用 `stop` 模式。tmpfs 可能被换出到 swap，需要防止明文进入磁盘时应禁用 swap 或使用加密 swap。
 - **可选本地解密验证**：若 VPS 配置了匹配私钥，仅在 `/dev/shm` 确认为 tmpfs 且空间足够时验证解密归档和 SQLite；否则跳过，不把明文数据目录写入持久磁盘。私钥仍建议离线保存。
 - **SHA256 与远端核验**：校验本地文件，GitHub 推送后比较本地与远端分支提交 ID，WebDAV 上传后回读并比较每个文件的 SHA256。
 - **本次运行结果**：每次运行有独立 ID 和阶段结果文件；锁冲突以退出码 `75` 明确标记跳过。升级前保护只接受本次的本地校验、服务恢复和远端核验成功结果。

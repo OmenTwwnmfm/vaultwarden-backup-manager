@@ -74,6 +74,7 @@ cleanup_staging() {
 trap cleanup_staging EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
+trap 'exit 129' HUP
 mkdir -m 700 -- "$STAGING/ciphertext"
 archive_copy="$STAGING/ciphertext/$(basename -- "$ARCHIVE")"
 echo "正在校验密文副本的 SHA256 和签名..."

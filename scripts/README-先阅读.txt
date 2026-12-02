@@ -1,4 +1,4 @@
-Vaultwarden Backup Manager v1.6.6
+Vaultwarden Backup Manager v1.6.7
 =======================================
 
 适用环境
@@ -71,7 +71,9 @@ Vaultwarden Backup Manager v1.6.6
   vw-YYYYMMDD-HHMMSS.manifest.json.age.sha256
   vw-YYYYMMDD-HHMMSS.manifest.json.age.sha256.sig
 
-恢复前生成的 pre-restore-*.tar.gz.age 是当前生产数据的加密回滚快照，不替代常规备份。[05] 使用离线 age 私钥验证，[08] 恢复生产数据，[09] 使用隔离临时容器演练。验证和演练的明文暂存目录必须位于 /dev/shm tmpfs；不可用时操作会停止，避免明文写入持久磁盘。
+恢复前生成的 pre-restore-*.tar.gz.age 是当前生产数据的加密回滚快照，不替代常规备份。[05] 使用离线 age 私钥验证，[08] 恢复生产数据，[09] 使用隔离临时容器演练。验证、正式恢复和演练的明文暂存目录必须位于 /dev/shm tmpfs；在线备份的 SQLite 副本也使用该目录。不可用或空间不足时停止操作。tmpfs 可能换出到 swap，敏感环境须禁用 swap 或使用加密 swap。
+
+备份与恢复要求唯一 /data 挂载，拒绝容器内及宿主机数据目录内的子挂载。本次快照先上传，再补传历史积压；Git 工作目录已有暂存修改时拒绝上传并保留原暂存区。
 
 自动备份
 --------

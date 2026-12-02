@@ -64,6 +64,7 @@ DATA_DIR="unknown"
 FILENAME="unknown"
 SIZE_BYTES=0
 VALIDATE_DIR=""
+ONLINE_DIR=""
 OUTPUT_CREATED=false
 MANIFEST_CREATED=false
 MANIFEST_COMPLETE=false
@@ -173,6 +174,7 @@ OUTPUT="$BACKUP_DIR/$FILENAME"
 MANIFEST_OUTPUT="$BACKUP_DIR/$MANIFEST_FILENAME"
 TMP_ROOT="$(mktemp -d /var/tmp/vw-backup.XXXXXX)"
 STOPPED=0
+VW_CONTAINER_STOPPED_BY_HELPER=0
 SNAPSHOT_CREATED=false
 LOCAL_VERIFIED=false
 DECRYPT_VERIFIED=false
@@ -265,7 +267,9 @@ check_backup_ages() {
 on_exit() {
   local rc=$?
   trap - EXIT
-  if [[ "$STOPPED" == 1 ]]; then
+  trap '' INT TERM HUP
+  if [[ "$STOPPED" == 1 || "${VW_CONTAINER_STOPPED_BY_HELPER:-0}" == 1 ]]; then
+    CONTAINER="${VW_DETECTED_CONTAINER:-$CONTAINER}"
     echo "CRITICAL: attempting to restart Vaultwarden after backup error..."
     vw_perf_stage_begin "recovery_container_start_command"
     if docker start "$CONTAINER" >/dev/null; then
@@ -276,6 +280,7 @@ on_exit() {
       if wait_container_healthy "$CONTAINER" 120 2 2; then health_rc=0; else health_rc=$?; fi
       vw_perf_stage_end aggregate
       if (( health_rc == 0 )); then
+        VW_CONTAINER_STOPPED_BY_HELPER=0
         SERVICE_RESTORED=true
         vw_perf_downtime_end success
         echo "Vaultwarden restart succeeded."
@@ -296,6 +301,7 @@ on_exit() {
   if [[ -n "${VW_PERF_DOWNTIME_START_MS:-}" ]]; then vw_perf_downtime_end aggregate; fi
   [[ -n "${TMP_ROOT:-}" && -d "$TMP_ROOT" ]] && rm -rf -- "$TMP_ROOT"
   [[ -n "${VALIDATE_DIR:-}" && -d "$VALIDATE_DIR" ]] && rm -rf -- "$VALIDATE_DIR"
+  [[ -n "${ONLINE_DIR:-}" && -d "$ONLINE_DIR" ]] && rm -rf -- "$ONLINE_DIR"
   if [[ "${VW_PERF_STARTED:-0}" == 1 && "${VW_PERF_FINISHED:-0}" != 1 ]]; then
     if (( rc == 0 )); then vw_perf_finish success; else vw_perf_finish failed; fi
   fi
@@ -321,6 +327,9 @@ on_exit() {
   exit "$rc"
 }
 trap on_exit EXIT
+trap 'FAILURE_REASON="backup interrupted by SIGINT"; exit 130' INT
+trap 'FAILURE_REASON="backup interrupted by SIGTERM"; exit 143' TERM
+trap 'FAILURE_REASON="backup interrupted by SIGHUP"; exit 129' HUP
 write_result running "backup started" || { FAILURE_REASON="could not record run state"; exit 1; }
 if [[ -e "$OUTPUT" || -e "$MANIFEST_OUTPUT" ]]; then
   FAILURE_REASON="output filename already exists; refusing to overwrite an earlier artifact"
@@ -333,6 +342,7 @@ fi
 OLD_CONTAINER="$CONTAINER"; OLD_DATA_DIR="$DATA_DIR"
 if ! vw_find_target "$CONTAINER" "$DATA_DIR" true; then FAILURE_REASON="cannot identify unique running Vaultwarden container"; exit 1; fi
 CONTAINER="$VW_DETECTED_CONTAINER"; DATA_DIR="$VW_DETECTED_DATA_DIR"
+vw_require_single_data_mount "$CONTAINER" "$DATA_DIR" || { FAILURE_REASON="cannot verify a single complete /data mount"; exit 1; }
 [[ "$CONTAINER" == "$OLD_CONTAINER" ]] || echo "INFO: container was recreated: $OLD_CONTAINER -> $CONTAINER"
 [[ "$DATA_DIR" == "$OLD_DATA_DIR" ]] || echo "INFO: data path updated: $OLD_DATA_DIR -> $DATA_DIR"
 # Only rewrite the config when discovery changed it, so a scheduled run does
@@ -355,13 +365,12 @@ if [[ -n "$UNSUPPORTED_ENTRY" ]]; then
 fi
 
 DATA_CANON=$(readlink -f -- "$DATA_DIR"); BACKUP_CANON=$(readlink -m -- "$BACKUP_DIR")
-paths_overlap() { local a="$1" b="$2"; [[ "$a" == "$b" || "$a" == "$b/"* || "$b" == "$a/"* ]]; }
-if paths_overlap "$DATA_CANON" "$BACKUP_CANON"; then
+if vw_paths_overlap "$DATA_CANON" "$BACKUP_CANON"; then
   FAILURE_REASON="DATA_DIR and BACKUP_DIR overlap"; echo "ERROR: $FAILURE_REASON"; exit 1
 fi
 if [[ "$UPLOAD_TARGET" == github || "$SECONDARY_TARGET" == github || -d "$STATE_DIR/pending/github" ]]; then
   REPO_CANON=$(readlink -m -- "$REPO_DIR")
-  if paths_overlap "$DATA_CANON" "$REPO_CANON" || paths_overlap "$BACKUP_CANON" "$REPO_CANON"; then
+  if vw_paths_overlap "$DATA_CANON" "$REPO_CANON" || vw_paths_overlap "$BACKUP_CANON" "$REPO_CANON"; then
     FAILURE_REASON="DATA_DIR, BACKUP_DIR and REPO_DIR overlap"; echo "ERROR: $FAILURE_REASON"; exit 1
   fi
 fi
@@ -380,7 +389,17 @@ vw_require_free_space /var/tmp "$MIN_FREE_BYTES" "临时目录" || { FAILURE_REA
 AVAILABLE_BYTES=$(df -PB1 -- "$BACKUP_DIR" | awk 'NR==2 {print $4}')
 echo "Available backup disk: $(vw_format_bytes "$AVAILABLE_BYTES")"
 upload_snapshot() (
-  local target="$1" archive="$2" name manifest member remote_head local_head attempt existing_url
+  local target="$1" archive="$2" name manifest member remote_head local_head attempt existing_url index_rc=0
+  git_with_backup_identity() {
+    git -C "$REPO_DIR" -c user.name='Vaultwarden Backup' -c user.email='vaultwarden-backup@localhost' "$@"
+  }
+  sync_branch() {
+    if ! git_with_backup_identity -c rebase.updateRefs=false rebase --no-autostash "origin/$GITHUB_BRANCH"; then
+      git -C "$REPO_DIR" rebase --abort >/dev/null 2>&1 || true
+      echo "GitHub sync could not rebase onto the latest remote branch; local ciphertext retained." >&2
+      return 1
+    fi
+  }
   python3 "$STORAGE_TOOL" verify-signature "$archive" || return 1
   manifest="${archive%.tar.gz.age}.manifest.json.age"
   python3 "$STORAGE_TOOL" verify-signature "$manifest" || return 1
@@ -396,8 +415,10 @@ upload_snapshot() (
   vw_require_free_space "$REPO_DIR" "$MIN_FREE_BYTES" "Git 仓库目录" || return 1
   existing_url=$(git -C "$REPO_DIR" remote get-url origin) || return 1
   [[ "$existing_url" == "$GITHUB_REPO" ]] || { echo "GitHub worktree origin does not match the backup configuration."; return 1; }
-  printf -v GIT_SSH_COMMAND 'ssh -i %q -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts' "$GITHUB_SSH_KEY"
+  git -C "$REPO_DIR" diff --cached --quiet || { echo "GitHub worktree index is not clean or cannot be read; staged changes were left untouched." >&2; return 1; }
+  printf -v GIT_SSH_COMMAND 'ssh -i %q -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts' "$GITHUB_SSH_KEY"
   export GIT_SSH_COMMAND
+  export GIT_TERMINAL_PROMPT=0
   remote_head=$(git -C "$REPO_DIR" ls-remote --heads origin "refs/heads/$GITHUB_BRANCH") || return 1
   if [[ -n "$remote_head" ]]; then
     git -C "$REPO_DIR" fetch origin "+refs/heads/$GITHUB_BRANCH:refs/remotes/origin/$GITHUB_BRANCH" || return 1
@@ -406,7 +427,7 @@ upload_snapshot() (
     fi
   fi
   [[ "$(git -C "$REPO_DIR" branch --show-current)" == "$GITHUB_BRANCH" ]] || git -C "$REPO_DIR" switch "$GITHUB_BRANCH" || return 1
-  if [[ -n "$remote_head" ]]; then git -C "$REPO_DIR" merge --ff-only "origin/$GITHUB_BRANCH" || return 1; fi
+  if [[ -n "$remote_head" ]]; then sync_branch || return 1; fi
   git -C "$REPO_DIR" diff --cached --quiet || return 1
   local -a members=()
   for member in "$archive" "$archive.sha256" "$archive.sha256.sig" "$manifest" "$manifest.sha256" "$manifest.sha256.sig"; do
@@ -419,9 +440,18 @@ upload_snapshot() (
     fi
     members+=("$(basename -- "$member")")
   done
-  git -C "$REPO_DIR" add -- "${members[@]}" || return 1
-  if ! git -C "$REPO_DIR" diff --cached --quiet; then
-    git -C "$REPO_DIR" commit -m "Vaultwarden encrypted backup $name" || return 1
+  if git -C "$REPO_DIR" add -- "${members[@]}"; then
+    git -C "$REPO_DIR" diff --cached --quiet || index_rc=$?
+  else
+    index_rc=2
+  fi
+  if (( index_rc > 1 )) ||
+    { (( index_rc == 1 )) && ! git_with_backup_identity commit -m "Vaultwarden encrypted backup $name"; }; then
+    if ! git -C "$REPO_DIR" reset -q -- "${members[@]}"; then
+      echo "Could not clear the staged backup paths; inspect the GitHub worktree index before retrying." >&2
+    fi
+    echo "Could not commit the backup to the Git worktree; local ciphertext retained." >&2
+    return 1
   fi
   for ((attempt=1; attempt<=GIT_PUSH_RETRIES; attempt++)); do
     if git -C "$REPO_DIR" push origin "$GITHUB_BRANCH"; then
@@ -438,11 +468,7 @@ upload_snapshot() (
       echo "GitHub push attempt $attempt failed; refreshing remote state before retry."
       sleep "$GIT_RETRY_DELAY"
       git -C "$REPO_DIR" fetch origin "+refs/heads/$GITHUB_BRANCH:refs/remotes/origin/$GITHUB_BRANCH" || return 1
-      if ! git -C "$REPO_DIR" rebase "origin/$GITHUB_BRANCH"; then
-        git -C "$REPO_DIR" rebase --abort >/dev/null 2>&1 || true
-        echo "GitHub push retry could not rebase onto the latest remote branch." >&2
-        return 1
-      fi
+      sync_branch || return 1
     fi
   done
   return 1
@@ -468,14 +494,6 @@ try_pending_upload() {
 }
 
 mkdir -p "$STATE_DIR/pending/github" "$STATE_DIR/pending/webdav"
-for queued_target in github webdav; do
-  for pending_marker in "$STATE_DIR/pending/$queued_target"/vw-*.tar.gz.age; do
-    [[ -f "$pending_marker" && ! -L "$pending_marker" ]] || continue
-    queue_rc=0
-    try_pending_upload "$queued_target" "$pending_marker" || queue_rc=$?
-    (( queue_rc == 0 || queue_rc == 3 )) || break
-  done
-done
 
 vw_perf_stage_end success
 vw_perf_stage_begin "manifest_generation"
@@ -490,9 +508,14 @@ SNAPSHOT_SOURCE="$DATA_DIR"
 if [[ "$SNAPSHOT_MODE" == online ]]; then
   echo "Creating an online SQLite snapshot while Vaultwarden is running..."
   echo "NOTE: online mode keeps db.sqlite3 consistent; attachments/sends are copied best-effort while the service runs."
-  SNAPSHOT_SOURCE="$TMP_ROOT/online"
-  vw_require_free_space "$TMP_ROOT" "$BACKUP_REQUIRED_BYTES" "在线备份暂存目录" || { FAILURE_REASON="insufficient free space for the online snapshot staging directory"; exit 1; }
-  mkdir "$SNAPSHOT_SOURCE"
+  ONLINE_DIR=$(vw_require_tmpfs_dir vw-backup-online) || { FAILURE_REASON="online SQLite snapshot requires /dev/shm tmpfs"; exit 1; }
+  SNAPSHOT_SOURCE="$ONLINE_DIR"
+  ONLINE_REQUIRED_BYTES=$(( DB_BYTES + DB_BYTES / 5 + 32 * 1024 * 1024 ))
+  if [[ -f "$DATA_DIR/db.sqlite3-wal" ]]; then
+    WAL_BYTES=$(stat -c '%s' -- "$DATA_DIR/db.sqlite3-wal" 2>/dev/null) || WAL_BYTES=0
+    ONLINE_REQUIRED_BYTES=$(( ONLINE_REQUIRED_BYTES + WAL_BYTES ))
+  fi
+  vw_require_free_space "$ONLINE_DIR" "$ONLINE_REQUIRED_BYTES" "在线备份 tmpfs" || { FAILURE_REASON="insufficient tmpfs space for online SQLite snapshot; increase /dev/shm or use stop mode"; exit 1; }
   if ! sqlite3 -readonly "$DATA_DIR/db.sqlite3" ".timeout 10000" ".backup '$SNAPSHOT_SOURCE/db.sqlite3'"; then
     FAILURE_REASON="online SQLite .backup snapshot failed (database busy for more than 10s or unreadable)"
     echo "ERROR: $FAILURE_REASON"
@@ -562,6 +585,10 @@ while ! create_encrypted_snapshot; do
   exit 1
 done
 [[ -s "$OUTPUT" ]] || { FAILURE_REASON="encrypted archive is empty"; exit 1; }
+if [[ -n "$ONLINE_DIR" ]]; then
+  rm -rf -- "$ONLINE_DIR"
+  ONLINE_DIR=""
+fi
 SNAPSHOT_CREATED=true
 SIZE_BYTES=$(stat -c '%s' "$OUTPUT")
 HEADER=$(head -n 1 "$OUTPUT" 2>/dev/null || true)
@@ -578,6 +605,7 @@ echo "Encrypted snapshot created. Restarting Vaultwarden before network upload..
 vw_perf_stage_begin "container_start_command"
 if ! docker start "$CONTAINER" >/dev/null; then FAILURE_REASON="snapshot made but docker start failed"; vw_perf_stage_end failed; exit 1; fi
 STOPPED=0
+VW_CONTAINER_STOPPED_BY_HELPER=0
 vw_perf_stage_end success
 else
   vw_perf_record_event SERVICE_DOWNTIME 0 aggregate 0
@@ -640,6 +668,7 @@ MANIFEST_VERIFIED=true
 python3 "$STORAGE_TOOL" sign "$OUTPUT" && python3 "$STORAGE_TOOL" sign "$MANIFEST_OUTPUT" || { FAILURE_REASON="backup signing failed; local ciphertext retained"; exit 1; }
 vw_perf_stage_end success "$SIZE_BYTES"
 targets=("$UPLOAD_TARGET")
+declare -A current_upload_failed=()
 if [[ "$SECONDARY_TARGET" != none && "$SECONDARY_TARGET" != "$UPLOAD_TARGET" ]]; then
   targets+=("$SECONDARY_TARGET")
 fi
@@ -663,6 +692,7 @@ for target in "${targets[@]}"; do
     [[ "$target" != "$UPLOAD_TARGET" ]] || REMOTE_VERIFIED=true
     vw_perf_stage_end success "$SIZE_BYTES"
   else
+    current_upload_failed[$target]=1
     vw_perf_stage_end failed "$SIZE_BYTES"
     if [[ "$target" == "$UPLOAD_TARGET" ]]; then
       (( upload_rc != 3 )) || PRIMARY_REJECTED=true
@@ -672,6 +702,22 @@ for target in "${targets[@]}"; do
       vw_notify failure "Vaultwarden: secondary backup to $target is pending ($FILENAME)." || true
     fi
   fi
+done
+current_git_commit=""
+if [[ "$REMOTE_VERIFIED_GITHUB" == true ]]; then
+  current_git_commit=$(cat "$TMP_ROOT/github-verified-commit")
+fi
+for queued_target in github webdav; do
+  [[ "${current_upload_failed[$queued_target]:-0}" == 0 ]] || continue
+  for pending_marker in "$STATE_DIR/pending/$queued_target"/vw-*.tar.gz.age; do
+    [[ -f "$pending_marker" && ! -L "$pending_marker" ]] || continue
+    queue_rc=0
+    try_pending_upload "$queued_target" "$pending_marker" || queue_rc=$?
+    if (( queue_rc == 0 )) && [[ "$queued_target" == github && -n "$current_git_commit" ]]; then
+      current_git_commit=$(cat "$TMP_ROOT/github-verified-commit")
+    fi
+    (( queue_rc == 0 || queue_rc == 3 )) || break
+  done
 done
 if [[ "$REMOTE_VERIFIED" != true ]]; then
   if [[ "${PRIMARY_REJECTED:-false}" == true ]]; then
@@ -684,7 +730,7 @@ fi
 if [[ "$UPLOAD_TARGET" == webdav ]]; then
   python3 "$STORAGE_TOOL" prune-local "$BACKUP_DIR" "$RETENTION_DAYS" --webdav --pending "$STATE_DIR/pending" || echo "WARNING: WebDAV local retention cleanup did not complete."
 else
-  python3 "$STORAGE_TOOL" prune-local "$BACKUP_DIR" "$RETENTION_DAYS" --replica-git "$REPO_DIR" "$(cat "$TMP_ROOT/github-verified-commit")" --pending "$STATE_DIR/pending" || echo "WARNING: GitHub local retention cleanup did not complete."
+  python3 "$STORAGE_TOOL" prune-local "$BACKUP_DIR" "$RETENTION_DAYS" --replica-git "$REPO_DIR" "$current_git_commit" --pending "$STATE_DIR/pending" || echo "WARNING: GitHub local retention cleanup did not complete."
 fi
 if [[ "$REMOTE_VERIFIED_WEBDAV" == true && "${WEBDAV_RETENTION_DAYS:-0}" != 0 ]]; then
   python3 "$STORAGE_TOOL" prune-webdav "$BACKUP_DIR" "$WEBDAV_RETENTION_DAYS" "${WEBDAV_MIN_KEEP:-7}" --pending "$STATE_DIR/pending" || echo "WARNING: WebDAV remote retention cleanup did not complete."

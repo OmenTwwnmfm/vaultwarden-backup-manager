@@ -33,6 +33,9 @@ vw_perf_downtime_begin() { return 0; }
 vw_perf_downtime_end() { return 0; }
 vw_perf_record_event() { return 0; }
 vw_require_free_space() { return 0; }
+vw_require_tmpfs_dir() { "$VW_TEST_REAL_MKTEMP" -d "$VW_TEST_ROOT/$1.XXXXXX"; }
+vw_paths_overlap() { [[ "$1" == / || "$2" == / || "$1" == "$2" || "$1" == "$2/"* || "$2" == "$1/"* ]]; }
+vw_require_single_data_mount() { return 0; }
 vw_notify() { printf '%s\n' "$2" >> "$VW_TEST_ROOT/notifications"; }
 vw_format_bytes() { printf '%s bytes' "$1"; }
 COMMON

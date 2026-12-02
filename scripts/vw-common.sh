@@ -63,7 +63,7 @@ vw_require_tmpfs_dir() {
   local prefix="$1" root="/dev/shm" filesystem available directory
   filesystem=$(stat -f -c '%T' -- "$root" 2>/dev/null || true)
   [[ "$filesystem" == tmpfs ]] || {
-    vw_error "无法使用 /dev/shm：它不存在或不是 tmpfs。本地解密验证需要 tmpfs，以免把明文写到持久磁盘。"
+    vw_error "无法使用 /dev/shm：它不存在或不是 tmpfs。明文暂存需要 tmpfs，以免写到持久磁盘。"
     return 1
   }
   available=$(df -PB1 -- "$root" 2>/dev/null | awk 'NR == 2 {print $4}' || true)
@@ -71,6 +71,36 @@ vw_require_tmpfs_dir() {
   directory=$(mktemp -d "${root}/${prefix}.XXXXXX") || return 1
   chmod 700 -- "$directory" || { rm -rf -- "$directory"; return 1; }
   printf '%s' "$directory"
+}
+
+vw_paths_overlap() {
+  [[ "$1" == / || "$2" == / || "$1" == "$2" || "$1" == "$2/"* || "$2" == "$1/"* ]]
+}
+
+vw_require_single_data_mount() {
+  local container="$1" data_dir="$2" mounts_json
+  mounts_json=$(docker inspect -f '{{json .Mounts}}' "$container") || return 1
+  python3 - "$data_dir" "$mounts_json" <<'PY'
+import json
+import os
+import re
+import sys
+
+data_dir = os.path.realpath(sys.argv[1])
+mounts = json.loads(sys.argv[2]) or []
+roots = [mount for mount in mounts if mount.get("Destination") == "/data"]
+if (data_dir == "/" or len(roots) != 1 or roots[0].get("Type") not in ("bind", "volume")
+        or os.path.realpath(roots[0].get("Source") or "/") != data_dir):
+    sys.exit("无法确认容器 /data 对应预期的宿主机目录；操作已停止。")
+if any(mount.get("Destination", "").startswith("/data/") for mount in mounts):
+    sys.exit("发现容器内 /data 的子挂载；操作已停止。")
+root = os.fsencode(data_dir) + b"/"
+with open("/proc/self/mountinfo", "rb") as mounts:
+    for entry in mounts:
+        path = re.sub(rb"\\([0-7]{3})", lambda match: bytes([int(match[1], 8)]), entry.split()[4])
+        if path.startswith(root):
+            sys.exit("发现宿主机数据目录内的子挂载；为避免漏备份或覆盖其他卷，操作已停止。")
+PY
 }
 
 # Exports: VW_DETECTED_CONTAINER, VW_DETECTED_IMAGE, VW_DETECTED_STATUS,
@@ -258,6 +288,7 @@ vw_ensure_target_stopped() {
     vw_info "容器名称已变化；已按 /data 路径确认新容器：$preferred_container -> $VW_DETECTED_CONTAINER"
   fi
   preferred_container="$VW_DETECTED_CONTAINER"
+  vw_require_single_data_mount "$preferred_container" "$expected_data_dir" || return 1
   status=$(docker inspect -f '{{.State.Status}}' "$preferred_container" 2>/dev/null) || {
     vw_error "无法确认容器状态：$preferred_container"
     return 1
@@ -268,11 +299,11 @@ vw_ensure_target_stopped() {
         vw_error "无法解除容器暂停状态：$preferred_container"
         return 1
       fi
+      VW_CONTAINER_STOPPED_BY_HELPER=1
       if ! docker stop --time "$timeout_s" "$preferred_container" >/dev/null; then
         vw_error "无法停止容器：$preferred_container"
         return 1
       fi
-      VW_CONTAINER_STOPPED_BY_HELPER=1
       ;;
     created|exited|dead) ;;
     *)

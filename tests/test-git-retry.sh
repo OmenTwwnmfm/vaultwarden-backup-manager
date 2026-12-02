@@ -5,6 +5,8 @@ ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP="$(mktemp -d)"
 trap 'rm -rf -- "$TMP"' EXIT
 mkdir -p "$TMP/bin" "$TMP/backup" "$TMP/tmp"
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL EMAIL
 
 git init --quiet --bare --initial-branch=main "$TMP/remote.git"
 git clone --quiet "$TMP/remote.git" "$TMP/seed"
@@ -18,8 +20,7 @@ git -C "$TMP/seed" commit --quiet -m 'Initial backup branch'
 git -C "$TMP/seed" push --quiet origin main
 
 git clone --quiet "$TMP/remote.git" "$TMP/repo"
-git -C "$TMP/repo" config user.name Tester
-git -C "$TMP/repo" config user.email test@example.invalid
+git -C "$TMP/repo" config user.useConfigOnly true
 git clone --quiet "$TMP/remote.git" "$TMP/side"
 git -C "$TMP/side" config user.name Tester
 git -C "$TMP/side" config user.email test@example.invalid
@@ -77,6 +78,21 @@ TMP_ROOT="$TMP/tmp"
 BACKUP_DIR="$TMP/backup"
 vw_require_free_space() { return 0; }
 
+mkdir "$TMP/hooks"
+git -C "$REPO_DIR" config core.hooksPath "$TMP/hooks"
+printf '#!/bin/sh\nexit 1\n' > "$TMP/hooks/pre-commit"
+chmod +x "$TMP/hooks/pre-commit"
+printf 'unrelated staged change\n' > "$REPO_DIR/other.txt"
+git -C "$REPO_DIR" add other.txt
+if upload_snapshot github "$BACKUP_DIR/$archive_name"; then exit 1; fi
+[[ "$(git -C "$REPO_DIR" diff --cached --name-only)" == other.txt ]]
+git -C "$REPO_DIR" reset -q -- other.txt
+if upload_snapshot github "$BACKUP_DIR/$archive_name"; then exit 1; fi
+git -C "$REPO_DIR" diff --cached --quiet
+cmp "$BACKUP_DIR/$archive_name" "$REPO_DIR/$archive_name"
+[[ ! -e "$VW_TEST_INJECTED" ]]
+rm -- "$TMP/hooks/pre-commit"
+
 upload_snapshot github "$BACKUP_DIR/$archive_name"
 
 git -C "$TMP/repo" show-ref --verify --quiet refs/heads/main
@@ -85,4 +101,6 @@ grep -Fq 'Concurrent remote change' <<<"$history"
 git -C "$TMP/remote.git" show refs/heads/main:README >/dev/null
 git -C "$TMP/remote.git" show "refs/heads/main:$archive_name" >/dev/null
 git -C "$TMP/remote.git" show refs/heads/main:remote-change.txt >/dev/null
+[[ "$(git -C "$TMP/remote.git" log -1 --format='%an|%cn' main)" == 'Vaultwarden Backup|Vaultwarden Backup' ]]
+echo 'PASS: rejected commit leaves the index clean, unrelated staging is preserved, and Git identity needs no setup'
 echo 'PASS: GitHub push retry refreshes the remote and rebases before retrying'

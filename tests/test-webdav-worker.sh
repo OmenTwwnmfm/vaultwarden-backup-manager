@@ -30,6 +30,9 @@ vw_perf_downtime_begin() { return 0; }
 vw_perf_downtime_end() { return 0; }
 vw_perf_record_event() { return 0; }
 vw_require_free_space() { return 0; }
+vw_require_tmpfs_dir() { "$VW_TEST_REAL_MKTEMP" -d "$VW_TEST_ROOT/$1.XXXXXX"; }
+vw_paths_overlap() { [[ "$1" == / || "$2" == / || "$1" == "$2" || "$1" == "$2/"* || "$2" == "$1/"* ]]; }
+vw_require_single_data_mount() { return 0; }
 vw_notify() { return 0; }
 vw_format_bytes() { printf '%s bytes' "$1"; }
 COMMON
@@ -156,7 +159,7 @@ for outcome in success failed online dual; do
     VW_MANIFEST_TOOL="$ROOT/scripts/vw-manifest.py" VW_STATE_DIR="$TMP/dual/state" \
     VW_LOG_FILE="$TMP/dual/retry.log" VW_LOCK_FILE="$TMP/operation.lock" \
     VW_RUN_ID=dual-retry bash "$ROOT/scripts/vw-backup.sh" github || { cat "$TMP/dual/retry.log"; exit 1; }
-    [[ "$(tr '\n' ' ' < "$TMP/order")" == 'upload stop start healthy upload ' ]]
+    [[ "$(tr '\n' ' ' < "$TMP/order")" == 'stop start healthy upload upload ' ]]
     [[ -z "$(find "$TMP/dual/state/pending" -type f -print)" ]]
   fi
 done

@@ -111,6 +111,7 @@ local_backup_actions() {
 
 cleanup_restore() {
   local restore_rc="$1" stopped_by_script="$2" was_running="$3" container="$4" data_change_started="$5" staging="$6" temp_root="$7"
+  local staging_root="${8:-}"
   if [[ "${stopped_by_script:-0}" == "1" && "${was_running:-0}" == "1" && -n "${container:-}" ]]; then
     if [[ "${data_change_started:-0}" == "1" ]]; then
       echo "严重提醒：恢复过程中断，数据目录可能处于恢复中间状态。为避免使用不完整数据，容器保持停止。" >&2
@@ -141,6 +142,7 @@ cleanup_restore() {
   fi
   vw_perf_downtime_end aggregate
   [[ -n "${staging:-}" ]] && rm -rf -- "$staging"
+  [[ -n "${staging_root:-}" ]] && rm -rf -- "$staging_root"
   [[ -n "${temp_root:-}" ]] && rm -rf -- "$temp_root"
   if [[ "${VW_PERF_STARTED:-0}" == 1 && "${VW_PERF_FINISHED:-0}" != 1 ]]; then
     if (( restore_rc == 0 )); then vw_perf_finish success; else vw_perf_finish failed; fi
@@ -151,7 +153,14 @@ cleanup_restore() {
 finish_restore() {
   local restore_rc="$1" restored_state="$2" archive="$3" container="$4"
   local stopped_by_script="$5" was_running="$6" data_change_started="$7" staging="$8" temp_root="$9"
-  cleanup_restore "$restore_rc" "$stopped_by_script" "$was_running" "$container" "$data_change_started" "$staging" "$temp_root"
+  local staging_root="${10:-}"
+  trap '' INT TERM HUP
+  if [[ "${stop_in_progress:-0}" == 1 && "${VW_CONTAINER_STOPPED_BY_HELPER:-0}" == 1 ]]; then
+    container="$VW_DETECTED_CONTAINER"
+    stopped_by_script=1
+    was_running=1
+  fi
+  cleanup_restore "$restore_rc" "$stopped_by_script" "$was_running" "$container" "$data_change_started" "$staging" "$temp_root" "$staging_root"
   exec 8>&-
   if (( restore_rc != 0 )); then
     vw_notify failure "Vaultwarden 恢复失败（退出码 $restore_rc）。请查看恢复终端输出，确认回滚及容器状态。" false restore || true
@@ -162,7 +171,8 @@ finish_restore() {
 }
 
 rollback_from_snapshot() {
-  local data_dir="$1" identity="$2" rollback_archive="$3"
+  local container="$1" data_dir="$2" identity="$3" rollback_archive="$4"
+  vw_require_single_data_mount "$container" "$data_dir" || return 1
   find "$data_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || return 1
   age -d -i "$identity" "$rollback_archive" | tar --numeric-owner --same-owner -xzpf - -C "$data_dir" || return 1
   [[ -f "$data_dir/db.sqlite3" ]]
@@ -172,17 +182,19 @@ restore_from_github() (
   local source="${1:-choose}"
   # Run restore in a subshell so decrypted staging data is removed even if the
   # user interrupts the operation or an unexpected command fails.
-  local temp_root="" staging="" container="" stopped_by_script=0 data_change_started=0 restored_state="" selection_rc=0
-  trap 'finish_restore "$?" "${restored_state:-}" "${archive:-}" "${container:-}" "${stopped_by_script:-0}" "${was_running:-0}" "${data_change_started:-0}" "${staging:-}" "${temp_root:-}"' EXIT
+  local temp_root="" staging_root="" staging="" container="" stopped_by_script=0 data_change_started=0 restored_state="" selection_rc=0
+  local stop_in_progress=0 VW_CONTAINER_STOPPED_BY_HELPER=0
+  trap 'finish_restore "$?" "${restored_state:-}" "${archive:-}" "${container:-}" "${stopped_by_script:-0}" "${was_running:-0}" "${data_change_started:-0}" "${staging:-}" "${temp_root:-}" "${staging_root:-}"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  trap 'exit 129' HUP
 
   require_docker || return 1
   load_config || return 1
   [[ -x "$RESTORE_SCRIPT" ]] || { err "恢复准备脚本尚未安装，请先运行菜单 1。"; return 1; }
   local identity archive container_state data_dir rollback_archive timestamp start_choice
-  mkdir -p /run/lock
-  exec 8>"/run/lock/vaultwarden-backup.lock"
+  mkdir -p -- "$(dirname -- "${BACKUP_LOCK_FILE:-/run/lock/vaultwarden-backup.lock}")"
+  exec 8>"${BACKUP_LOCK_FILE:-/run/lock/vaultwarden-backup.lock}"
   if ! flock -n 8; then
     err "检测到另一个备份/恢复操作正在运行。请等它结束后再试。"
     return 1
@@ -210,7 +222,8 @@ restore_from_github() (
   echo
   echo "========== 第 3 步：校验、解密并暂存 =========="
   timestamp="$(date '+%Y%m%d-%H%M%S')-$$"
-  staging="$temp_root/staging"
+  staging_root=$(vw_require_tmpfs_dir "vw-${source}-restore") || return 1
+  staging="$staging_root/staging"
   if [[ -e "$staging" ]]; then err "暂存目录已存在：$staging"; rm -rf -- "$temp_root"; return 1; fi
   vw_perf_stage_begin "restore_decrypt_validate"
   accept_backup_signature "$archive" || {
@@ -237,6 +250,14 @@ restore_from_github() (
   done
   vw_perf_stage_begin "restore_target_preflight"
   data_dir="$DETECTED_DATA_DIR"
+  vw_require_single_data_mount "$container" "$data_dir" || return 1
+  local backup_canon identity_canon
+  backup_canon=$(readlink -m -- "$BACKUP_DIR") || return 1
+  identity_canon=$(readlink -f -- "$identity") || return 1
+  if vw_paths_overlap "$data_dir" "$backup_canon" || vw_paths_overlap "$data_dir" "$identity_canon"; then
+    err "备份目录或 age 私钥与要替换的 /data 路径重叠，已停止恢复。"
+    return 1
+  fi
   if ! container_state=$(docker inspect -f '{{.State.Status}}' "$container"); then
     err "无法读取容器状态。"
     rm -rf -- "$staging" "$temp_root"
@@ -295,11 +316,14 @@ restore_from_github() (
   if (( was_running == 1 )); then vw_perf_downtime_begin; fi
   info "正在确认目标容器身份并停止服务：$container"
   local stop_rc=0
+  stop_in_progress=1
   if vw_ensure_target_stopped "$container" "$data_dir" 30; then stop_rc=0; else stop_rc=$?; fi
   if [[ "${VW_CONTAINER_STOPPED_BY_HELPER:-0}" == 1 ]]; then
+    container="$VW_DETECTED_CONTAINER"
     stopped_by_script=1
     was_running=1
   fi
+  stop_in_progress=0
   if (( stop_rc != 0 )); then
     err "无法唯一确认目标容器已停止，未修改生产数据。"
     return 1
@@ -353,10 +377,12 @@ restore_from_github() (
 
   echo "正在再次确认容器已停止且 /data 身份未变化..."
   stop_rc=0
+  stop_in_progress=1
   if vw_ensure_target_stopped "$container" "$data_dir" 30; then stop_rc=0; else stop_rc=$?; fi
-  if [[ "${VW_CONTAINER_STOPPED_BY_HELPER:-0}" == 1 ]]; then stopped_by_script=1; fi
+  if [[ "${VW_CONTAINER_STOPPED_BY_HELPER:-0}" == 1 ]]; then container="$VW_DETECTED_CONTAINER"; stopped_by_script=1; was_running=1; fi
+  stop_in_progress=0
   if (( stop_rc != 0 )); then
-    err "覆盖前无法确认目标容器已停止；保留解密暂存与加密回滚快照。"
+    err "覆盖前无法确认目标容器已停止；加密回滚快照保留，解密暂存将在退出时清理。"
     return 1
   fi
   container="$VW_DETECTED_CONTAINER"
@@ -366,7 +392,7 @@ restore_from_github() (
   data_change_started=1
   if ! find "$data_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; then
     err "清理原 /data 目录内容失败，正在回滚。"
-    if rollback_from_snapshot "$data_dir" "$identity" "$rollback_archive"; then
+    if rollback_from_snapshot "$container" "$data_dir" "$identity" "$rollback_archive"; then
       rollback_ok=1
       data_change_started=0
       ok "原数据已从加密回滚快照恢复。"
@@ -381,7 +407,7 @@ restore_from_github() (
 
   if ! cp -a "$staging/data/." "$data_dir/" || [[ ! -f "$data_dir/db.sqlite3" ]]; then
     err "复制恢复数据失败，正在从加密的恢复前快照回滚。"
-    if rollback_from_snapshot "$data_dir" "$identity" "$rollback_archive"; then
+    if rollback_from_snapshot "$container" "$data_dir" "$identity" "$rollback_archive"; then
       rollback_ok=1
       data_change_started=0
       ok "原数据已从加密回滚快照恢复。"
@@ -445,7 +471,7 @@ restore_from_github() (
       vw_perf_stage_end success
       data_change_started=1
       vw_perf_stage_begin "restore_rollback_previous_data"
-      if rollback_from_snapshot "$data_dir" "$identity" "$rollback_archive"; then
+      if rollback_from_snapshot "$container" "$data_dir" "$identity" "$rollback_archive"; then
         vw_perf_stage_end success
         data_change_started=0
         vw_perf_stage_begin "restore_rollback_container_start"
@@ -519,12 +545,13 @@ verify_github_backup() (
   trap 'cleanup_verify "${temp_root:-}" "${staging_root:-}" "${staging:-}"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  trap 'exit 129' HUP
   require_root
   load_config || return 1
   [[ -x "$RESTORE_SCRIPT" ]] || { err "恢复准备脚本尚未安装，请先运行菜单 [22] 同步后台脚本。"; return 1; }
   command -v sqlite3 >/dev/null 2>&1 || { err "恢复验证需要 sqlite3 执行数据库完整性检查。请先安装依赖。"; return 1; }
-  mkdir -p /run/lock
-  exec 8>"/run/lock/vaultwarden-backup.lock"
+  mkdir -p -- "$(dirname -- "${BACKUP_LOCK_FILE:-/run/lock/vaultwarden-backup.lock}")"
+  exec 8>"${BACKUP_LOCK_FILE:-/run/lock/vaultwarden-backup.lock}"
   flock -n 8 || { err "另一个备份、恢复或清理操作正在运行。"; return 1; }
   temp_root=$(mktemp -d "/var/tmp/vw-${source}-verify.XXXXXX")
   chmod 700 "$temp_root"
@@ -596,6 +623,7 @@ restore_rehearsal() (
   trap 'cleanup_rehearsal "${test_name:-}" "${temp_root:-}" "${staging_root:-}"' EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+  trap 'exit 129' HUP
   require_root
   require_docker || return 1
   load_config || return 1
