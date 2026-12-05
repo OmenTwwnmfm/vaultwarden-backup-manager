@@ -1,4 +1,4 @@
-Vaultwarden Backup Manager v1.6.7
+Vaultwarden Backup Manager v1.7.0
 =======================================
 
 适用环境
@@ -23,7 +23,7 @@ Vaultwarden Backup Manager v1.6.7
 ------
 01 · 快速操作
   [01] 首次配置 / 重新检测容器与数据目录
-  [02] 立即执行备份（GitHub / WebDAV）
+  [02] 立即执行备份（GitHub / WebDAV / 双目标）
   [03] 检查当前环境与备份状态
 
 02 · 备份与验证
@@ -43,7 +43,7 @@ Vaultwarden Backup Manager v1.6.7
   [13] 上传 / 补传 WebDAV 备份（WebDAV）
 
 05 · 自动化与安全
-  [14] 安装 / 修改自动备份（GitHub / WebDAV）
+  [14] 安装 / 修改自动备份（GitHub / WebDAV / 双目标）
   [15] 查看定时任务状态
   [16] 暂停自动备份
   [17] 恢复自动备份

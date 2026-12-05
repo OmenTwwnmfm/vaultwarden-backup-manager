@@ -82,16 +82,8 @@ install_systemd_timer() {
   local hhmm frequency calendar default_hhmm target
   echo "可选备份频率：daily（每天）、weekly（每周日）、monthly（每月 1 日）。"
   while true; do
-    read_choice target "定时备份目标（github / webdav）" "${BACKUP_TARGET:-github}" github webdav || return 0
-    if [[ "$target" == webdav ]]; then
-      if ! python3 "$STORAGE_TOOL" list >/dev/null; then
-        err "WebDAV 连接失败，请检查配置后重试，或选择其他目标。"
-        continue
-      fi
-    elif [[ -z "$GITHUB_REPO" || ! -f "$GITHUB_SSH_KEY" || -z "${REPO_DIR:-}" || ! -d "$REPO_DIR/.git" ]]; then
-      err "GitHub 仓库、SSH 私钥或本地工作目录未配置。可选择其他目标，或返回菜单 [01] 配置。"
-      continue
-    fi
+    read_choice target "定时备份目标（github / webdav / both 双目标）" "${BACKUP_TARGET:-github}" github webdav both || return 0
+    validate_backup_target "$target" || continue
     break
   done
   read_choice frequency "备份频率 daily/weekly/monthly" "${BACKUP_FREQUENCY:-daily}" daily weekly monthly || return 0
@@ -114,7 +106,8 @@ install_systemd_timer() {
   BACKUP_FREQUENCY="$frequency"
   BACKUP_TARGET="$target"
   PRIMARY_TARGET="$target"
-  vw_update_config_values "SYSTEMD_TIME=$SYSTEMD_TIME" "BACKUP_FREQUENCY=$BACKUP_FREQUENCY" "BACKUP_TARGET=$BACKUP_TARGET" "PRIMARY_TARGET=$PRIMARY_TARGET" || { err "保存配置失败。"; return 1; }
+  SECONDARY_TARGET=none
+  vw_update_config_values "SYSTEMD_TIME=$SYSTEMD_TIME" "BACKUP_FREQUENCY=$BACKUP_FREQUENCY" "BACKUP_TARGET=$BACKUP_TARGET" "PRIMARY_TARGET=$PRIMARY_TARGET" "SECONDARY_TARGET=$SECONDARY_TARGET" || { err "保存配置失败。"; return 1; }
   cat > /etc/systemd/system/vw-backup.service <<'UNIT'
 [Unit]
 Description=Scheduled Vaultwarden encrypted backup
@@ -132,7 +125,8 @@ ExecStart=/usr/local/sbin/vw-backup.sh
 Nice=10
 IOSchedulingClass=best-effort
 IOSchedulingPriority=7
-TimeoutStartSec=infinity
+TimeoutStartSec=6h
+TimeoutStopSec=240s
 UNIT
   cat > /etc/systemd/system/vw-backup.timer <<UNIT
 [Unit]
@@ -202,7 +196,7 @@ preupgrade_backup() {
   run_id="$(date '+%Y%m%d-%H%M%S')-$$"
   result_file="/var/lib/vaultwarden-backup/runs/$run_id.env"
   echo "本次备份运行 ID：$run_id"
-  if VW_RUN_ID="$run_id" VW_COMMON_LIB="$common_lib" VW_MANIFEST_TOOL="$manifest_tool" bash "$worker" "$BACKUP_TARGET"; then rc=0; else rc=$?; fi
+  if VW_RUN_ID="$run_id" VW_COMMON_LIB="$common_lib" VW_MANIFEST_TOOL="$manifest_tool" bash "$worker"; then rc=0; else rc=$?; fi
   if (( rc == 0 )) && [[ -f "$result_file" ]] \
     && grep -Fxq 'STATUS=success' "$result_file" \
     && grep -Fxq "RUN_ID=$run_id" "$result_file" \
@@ -239,12 +233,17 @@ configure_backup_policy() {
   load_config || return 1
   local retention max_mib min_free retries delay secondary snapshot remote_retention remote_keep
   echo "========== 备份策略 =========="
-  read_validated retention "本地备份保留天数（清理前核验远端副本）" "${RETENTION_DAYS:-30}" input_decimal_range "保留天数必须为 1-3650。" 1 3650 || return 0
+  read_validated retention "本地备份保留天数（按目标核验副本或可信保留集）" "${RETENTION_DAYS:-30}" input_decimal_range "保留天数必须为 1-3650。" 1 3650 || return 0
   read_validated max_mib "单个加密备份文件最大 MiB（建议不超过 90）" "${MAX_FILE_MIB:-90}" input_decimal_range "文件限制必须为 1-95 MiB。" 1 95 || return 0
   read_validated min_free "数据盘最少可用空间 MB；不足则跳过备份" "${MIN_FREE_MB:-512}" input_decimal_range "最少可用空间必须为 100-999999999 MB。" 100 999999999 || return 0
   read_validated retries "GitHub 推送失败重试次数（1-10，WebDAV 不使用）" "${GIT_PUSH_RETRIES:-3}" input_decimal_range "重试次数必须为 1-10。" 1 10 || return 0
   read_validated delay "每次重试基础等待秒数" "${GIT_RETRY_DELAY:-15}" input_decimal_range "等待秒数必须为 1-600。" 1 600 || return 0
-  read_validated secondary "次目标 github / webdav / none" "${SECONDARY_TARGET:-none}" input_secondary_target_allowed "次目标必须为 github、webdav 或 none，且不能与主目标相同。" || return 0
+  if [[ "$BACKUP_TARGET" == both ]]; then
+    secondary=none
+    echo "当前双目标模式：GitHub 和 WebDAV 均须通过；不另外设置次目标。"
+  else
+    read_validated secondary "次目标 github / webdav / none（兼容旧配置；双目标推荐在 [14] 选择 both）" "${SECONDARY_TARGET:-none}" input_secondary_target_allowed "次目标必须为 github、webdav 或 none，且不能与主目标相同。" || return 0
+  fi
   secondary="${secondary,,}"
   read_choice snapshot "快照模式 stop / online" "${SNAPSHOT_MODE:-stop}" stop online || return 0
   if [[ "$snapshot" == online ]]; then

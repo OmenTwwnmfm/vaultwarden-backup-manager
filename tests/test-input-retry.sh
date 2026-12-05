@@ -87,6 +87,9 @@ run_backup_now() { printf '%s\n' "$1" >> "$TMP/calls"; }
 manual_backup_menu <<< $'wrong\nwebdav' > "$TMP/output" 2>&1
 [[ "$(cat "$TMP/calls")" == webdav ]] || fail 'manual backup discarded an invalid target instead of retrying'
 rm -f "$TMP/calls"
+manual_backup_menu <<< both > "$TMP/output" 2>&1
+[[ "$(cat "$TMP/calls")" == both ]] || fail 'manual backup did not accept both targets'
+rm -f "$TMP/calls"
 manual_backup_menu <<< 0 > "$TMP/output" 2>&1 || true
 [[ ! -e "$TMP/calls" ]] || fail '0 started a backup'
 manage_local_backups() { printf 'local-history\n' >> "$TMP/calls"; }

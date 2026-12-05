@@ -118,7 +118,7 @@ cleanup_restore() {
       echo "使用原 age 私钥和回滚文件完成恢复前，不要在 1Panel 或 docker compose 中启动该容器。" >&2
     else
       vw_perf_stage_begin "cleanup_container_start_command"
-      if docker start "$container" >/dev/null 2>&1; then
+      if vw_docker start "$container" >/dev/null 2>&1; then
         stopped_by_script=0
         vw_perf_stage_end success
         vw_perf_stage_begin "cleanup_health_check_wait"
@@ -192,7 +192,7 @@ restore_from_github() (
   require_docker || return 1
   load_config || return 1
   [[ -x "$RESTORE_SCRIPT" ]] || { err "恢复准备脚本尚未安装，请先运行菜单 1。"; return 1; }
-  local identity archive container_state data_dir rollback_archive timestamp start_choice
+  local identity archive container_state data_dir rollback_archive timestamp start_choice retry_target
   mkdir -p -- "$(dirname -- "${BACKUP_LOCK_FILE:-/run/lock/vaultwarden-backup.lock}")"
   exec 8>"${BACKUP_LOCK_FILE:-/run/lock/vaultwarden-backup.lock}"
   if ! flock -n 8; then
@@ -247,6 +247,8 @@ restore_from_github() (
     container="$DETECTED_CONTAINER"
     inspect_data_mount "$container" && break
     err "所选容器的数据挂载无效，请重新选择，或输入 0 返回。"
+    read_choice retry_target "是否重新选择恢复目标？yes/no" "no" yes no || return 0
+    [[ "$retry_target" == yes ]] || return 0
   done
   vw_perf_stage_begin "restore_target_preflight"
   data_dir="$DETECTED_DATA_DIR"
@@ -258,7 +260,7 @@ restore_from_github() (
     err "备份目录或 age 私钥与要替换的 /data 路径重叠，已停止恢复。"
     return 1
   fi
-  if ! container_state=$(docker inspect -f '{{.State.Status}}' "$container"); then
+  if ! container_state=$(vw_docker inspect -f '{{.State.Status}}' "$container"); then
     err "无法读取容器状态。"
     rm -rf -- "$staging" "$temp_root"
     return 1
@@ -346,7 +348,7 @@ restore_from_github() (
     err "创建恢复前加密快照失败，当前数据目录尚未修改。"
     rm -f -- "$rollback_archive"
     if ((was_running == 1)); then
-      if docker start "$container" >/dev/null 2>&1; then stopped_by_script=0; else warn "请在 1Panel 或 docker compose 中手动启动容器。"; fi
+      if vw_docker start "$container" >/dev/null 2>&1; then stopped_by_script=0; else warn "请在 1Panel 或 docker compose 中手动启动容器。"; fi
     fi
     return 1
   fi
@@ -354,7 +356,7 @@ restore_from_github() (
     err "恢复前加密快照为空，当前数据目录尚未修改。"
     rm -f -- "$rollback_archive"
     if ((was_running == 1)); then
-      if docker start "$container" >/dev/null 2>&1; then stopped_by_script=0; else warn "请在 1Panel 或 docker compose 中手动启动容器。"; fi
+      if vw_docker start "$container" >/dev/null 2>&1; then stopped_by_script=0; else warn "请在 1Panel 或 docker compose 中手动启动容器。"; fi
     fi
     return 1
   fi
@@ -364,7 +366,7 @@ restore_from_github() (
     err "恢复前回滚快照校验失败，生产数据尚未替换。"
     rm -f -- "$rollback_archive" "$rollback_archive.sha256" "$rollback_archive.sha256.sig"
     if ((was_running == 1)); then
-      if docker start "$container" >/dev/null 2>&1; then stopped_by_script=0; else warn "请在 1Panel 或 docker compose 中手动启动容器。"; fi
+      if vw_docker start "$container" >/dev/null 2>&1; then stopped_by_script=0; else warn "请在 1Panel 或 docker compose 中手动启动容器。"; fi
     fi
     return 1
   fi
@@ -400,7 +402,7 @@ restore_from_github() (
       err "严重错误：自动回滚失败！容器保持停止。回滚文件保留在：$rollback_archive"
     fi
     if ((was_running == 1 && rollback_ok == 1)); then
-      if docker start "$container" >/dev/null 2>&1; then stopped_by_script=0; else warn "请在 1Panel 或 docker compose 中手动启动容器。"; fi
+      if vw_docker start "$container" >/dev/null 2>&1; then stopped_by_script=0; else warn "请在 1Panel 或 docker compose 中手动启动容器。"; fi
     fi
     return 1
   fi
@@ -416,7 +418,7 @@ restore_from_github() (
       err "请勿删除该文件或当前数据目录；需要使用原 age 私钥手动解密恢复。"
     fi
     if ((was_running == 1 && rollback_ok == 1)); then
-      if docker start "$container" >/dev/null 2>&1; then stopped_by_script=0; else warn "请在 1Panel 或 docker compose 中手动启动容器。"; fi
+      if vw_docker start "$container" >/dev/null 2>&1; then stopped_by_script=0; else warn "请在 1Panel 或 docker compose 中手动启动容器。"; fi
     fi
     return 1
   fi
@@ -432,7 +434,7 @@ restore_from_github() (
   fi
   if [[ "${start_choice,,}" == "yes" ]]; then
     vw_perf_stage_begin "restore_container_start_command"
-    if docker start "$container" >/dev/null; then
+    if vw_docker start "$container" >/dev/null; then
       stopped_by_script=0
       vw_perf_stage_end success
     else
@@ -475,7 +477,7 @@ restore_from_github() (
         vw_perf_stage_end success
         data_change_started=0
         vw_perf_stage_begin "restore_rollback_container_start"
-        if docker start "$container" >/dev/null; then
+        if vw_docker start "$container" >/dev/null; then
           stopped_by_script=0
           vw_perf_stage_end success
           vw_perf_stage_begin "restore_rollback_health_wait"
@@ -490,7 +492,7 @@ restore_from_github() (
             vw_perf_downtime_end aggregate
             data_change_started=0
             vw_perf_stage_begin "restore_rollback_unhealthy_container_stop"
-            if docker stop --time 20 "$container" >/dev/null 2>&1; then
+            if vw_docker stop --time 20 "$container" >/dev/null 2>&1; then
               stopped_by_script=0
               vw_perf_stage_end success
               err "原数据已恢复，但回滚后的容器未通过健康检查，已停止容器。请用 docker logs 检查容器日志。"
@@ -609,8 +611,8 @@ verify_github_backup() (
 
 cleanup_rehearsal() {
   local test_name="$1" temp_root="$2" staging_root="$3"
-  if [[ -n "${test_name:-}" ]] && docker inspect "$test_name" >/dev/null 2>&1; then
-    docker rm -f "$test_name" >/dev/null 2>&1 || true
+  if [[ -n "${test_name:-}" ]] && vw_docker inspect "$test_name" >/dev/null 2>&1; then
+    vw_docker rm -f "$test_name" >/dev/null 2>&1 || true
   fi
   [[ -n "${temp_root:-}" ]] && rm -rf -- "$temp_root"
   [[ -n "${staging_root:-}" ]] && rm -rf -- "$staging_root"
@@ -632,9 +634,10 @@ restore_rehearsal() (
     err "无法确认生产 Vaultwarden 容器和 /data 路径。恢复演练停止。"
     return 1
   fi
-  image="$VW_DETECTED_IMAGE"
   container="$VW_DETECTED_CONTAINER"
-  docker image inspect "$image" >/dev/null 2>&1 || { err "当前镜像在本机不存在：$image。请先通过 1Panel 或 docker pull 拉取后再演练。"; return 1; }
+  image=$(vw_docker inspect -f '{{.Image}}' "$container") || return 1
+  [[ "$image" =~ ^sha256:[a-f0-9]{64}$ ]] || { err "无法确认生产容器的不可变镜像 ID。"; return 1; }
+  vw_docker image inspect "$image" >/dev/null 2>&1 || { err "生产镜像 ID 在本机不存在：$image。"; return 1; }
   temp_root=$(mktemp -d /var/tmp/vw-drill.XXXXXX); chmod 700 "$temp_root"
   vw_require_free_space "$temp_root" "$((MIN_FREE_MB * 1024 * 1024))" "恢复演练下载目录" || return 1
   select_source_archive choose "$temp_root" || selection_rc=$?
@@ -670,17 +673,21 @@ restore_rehearsal() (
   echo "隔离措施：--network none；不映射任何宿主机端口；仅挂载临时解密数据目录。"
   echo "测试容器可能写入其临时 /data，但不会挂载或修改生产 Vaultwarden 数据目录。"
   confirm_yes_upper "确认创建隔离的临时 Vaultwarden 容器进行启动测试？" || { warn "已取消。"; return 0; }
-  docker run -d --name "$test_name" --network none --restart=no \
+  vw_docker run -d --pull=never --name "$test_name" --network none --restart=no \
     --label "com.vw-backup-manager.restore-drill=true" \
     --mount "type=bind,src=$staging/data,dst=/data" "$image" >/dev/null || { err "临时容器创建失败。"; return 1; }
+  local drill_image
+  drill_image=$(vw_docker inspect -f '{{.Image}}' "$test_name") || return 1
+  [[ "$drill_image" == "$image" ]] || { err "演练镜像 ID 与生产容器不一致。"; return 1; }
+  printf '生产镜像 ID：%s\n演练镜像 ID：%s\n' "$image" "$drill_image"
   local passed=0
   if vw_wait_healthy "$test_name" 120 2 2; then passed=1; fi
-  state=$(docker inspect -f '{{.State.Status}}' "$test_name" 2>/dev/null || echo missing)
-  health=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$test_name" 2>/dev/null || echo unknown)
+  state=$(vw_docker inspect -f '{{.State.Status}}' "$test_name" 2>/dev/null || echo missing)
+  health=$(vw_docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$test_name" 2>/dev/null || echo unknown)
   echo
   echo "临时容器状态：$state；健康检查：$health"
   echo "临时容器启动日志："
-  docker logs --tail 60 "$test_name" 2>&1 || true
+  vw_docker logs --tail 60 "$test_name" 2>&1 || true
   if ((passed==1)); then
     ok "隔离恢复演练通过：归档成功解密，SQLite 检查已通过，Vaultwarden 容器进程正常运行。"
     mkdir -p -- "$(dirname -- "$BACKUP_RESULT_FILE")"
@@ -689,7 +696,7 @@ restore_rehearsal() (
   else
     err "隔离恢复演练未通过。生产容器和生产数据未被修改；请检查上面的临时容器日志、镜像兼容性和该备份版本。"
   fi
-  docker rm -f "$test_name" >/dev/null 2>&1 || true
+  vw_docker rm -f "$test_name" >/dev/null 2>&1 || true
   test_name=""
   return $((passed==1 ? 0 : 1))
 )

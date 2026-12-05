@@ -49,4 +49,27 @@ if restore_from_github local > "$TMP/output" 2>&1; then
   exit 1
 fi
 [[ ! -e "$TMP/staging-path" ]]
+vw_require_tmpfs_dir() { mktemp -d "$TMP/tmpfs.XXXXXX"; }
+cat > "$RESTORE_SCRIPT" <<'PREPARE'
+#!/usr/bin/env bash
+mkdir -p "$3/data"
+printf 'plaintext\n' > "$3/data/db.sqlite3"
+printf '%s\n' "$3" > "$VW_TEST_RESTORE_ROOT/staging-path"
+PREPARE
+source "$ROOT/scripts/manager-ui.sh"
+require_docker() { return 0; }
+RED='' GREEN='' YELLOW='' BLUE='' NC=''
+list_vaultwarden_containers() { DETECTED_CONTAINER=invalid-target; }
+inspect_data_mount() { return 1; }
+for answer in no 0 yes; do
+  rm -f -- "$TMP/staging-path"
+  restore_from_github local <<< "$answer" > "$TMP/output" 2>&1 || { cat "$TMP/output"; exit 1; }
+  stage_path=$(cat "$TMP/staging-path")
+  [[ ! -e "$stage_path" && ! -e "$(dirname -- "$stage_path")" ]]
+done
+rm -f -- "$TMP/staging-path"
+restore_from_github local </dev/null > "$TMP/output" 2>&1 || { cat "$TMP/output"; exit 1; }
+stage_path=$(cat "$TMP/staging-path")
+[[ ! -e "$stage_path" && ! -e "$(dirname -- "$stage_path")" ]]
 echo 'PASS: production restore requires tmpfs and removes plaintext staging after a failed prepare'
+echo 'PASS: invalid restore target supports retry, refusal, cancellation and EOF without looping or leaving plaintext'

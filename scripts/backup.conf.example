@@ -16,6 +16,10 @@ BACKUP_TARGET="github"
 PRIMARY_TARGET=""
 SECONDARY_TARGET="none"
 SNAPSHOT_MODE="stop"
+DOCKER_TIMEOUT_SECONDS="45"
+SQLITE_TIMEOUT_SECONDS="120"
+SNAPSHOT_TIMEOUT_SECONDS="900"
+HEALTH_TIMEOUT_SECONDS="120"
 WEBDAV_RETENTION_DAYS="0"
 WEBDAV_MIN_KEEP="7"
 ALERT_MAX_BACKUP_AGE_HOURS=""
@@ -43,4 +47,5 @@ NOTIFY_RESTORE_ON_SUCCESS="false"
 NOTIFY_RESTORE_ON_FAILURE="false"
 
 # WebDAV credentials are configured separately by menu 12 in /etc/vaultwarden-webdav.json.
-# BACKUP_TARGET accepts github or webdav for scheduled backups.
+# BACKUP_TARGET / PRIMARY_TARGET accepts github, webdav or both.
+# both requires verified uploads to GitHub AND WebDAV from the same snapshot.

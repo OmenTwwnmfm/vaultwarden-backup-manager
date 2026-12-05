@@ -293,7 +293,7 @@ write_config() {
     printf 'NOTIFY_RESTORE_ON_FAILURE=%q\n' "${NOTIFY_RESTORE_ON_FAILURE:-false}"
     printf 'BACKUP_TARGET=%q\n' "${BACKUP_TARGET:-github}"
     local setting
-    for setting in PRIMARY_TARGET SECONDARY_TARGET SNAPSHOT_MODE WEBDAV_RETENTION_DAYS WEBDAV_MIN_KEEP ALERT_MAX_BACKUP_AGE_HOURS ALERT_MAX_DRILL_AGE_DAYS CONTAINER_MATCH; do
+    for setting in PRIMARY_TARGET SECONDARY_TARGET SNAPSHOT_MODE WEBDAV_RETENTION_DAYS WEBDAV_MIN_KEEP ALERT_MAX_BACKUP_AGE_HOURS ALERT_MAX_DRILL_AGE_DAYS CONTAINER_MATCH DOCKER_TIMEOUT_SECONDS SQLITE_TIMEOUT_SECONDS SNAPSHOT_TIMEOUT_SECONDS HEALTH_TIMEOUT_SECONDS; do
       printf '%s=%q\n' "$setting" "${!setting-}"
     done
   } > "$tmp"
@@ -611,7 +611,7 @@ check_configuration() {
     "$VW_DETECTED_CONTAINER" "$VW_DETECTED_IMAGE" "$VW_DETECTED_STATUS" "$VW_DETECTED_DATA_DIR"
   [[ -s "$DATA_DIR/db.sqlite3" ]] || { err "db.sqlite3 不存在或大小为 0。"; return 1; }
   [[ "$AGE_RECIPIENT" == age1* ]] || { err "age 公钥格式错误。"; return 1; }
-  if [[ "$BACKUP_TARGET" == github ]]; then
+  if [[ "$BACKUP_TARGET" == github || "$BACKUP_TARGET" == both ]]; then
     [[ -f "$GITHUB_SSH_KEY" ]] || { err "SSH 私钥不存在：$GITHUB_SSH_KEY"; return 1; }
   fi
   case "${SECONDARY_TARGET:-none}" in
@@ -629,18 +629,17 @@ check_configuration() {
   printf '整个 /data 大小：%s\n' "$(du -sh "$DATA_DIR" | awk '{print $1}')"
   printf '数据目录剩余磁盘：%s\n' "$(df -h "$DATA_DIR" | awk 'NR==2 {print $4}')"
   ok "本地数据路径及容器检查通过。"
-  if [[ "$BACKUP_TARGET" == github || "${SECONDARY_TARGET:-none}" == github ]]; then
+  if [[ "$BACKUP_TARGET" == github || "$BACKUP_TARGET" == both || "${SECONDARY_TARGET:-none}" == github ]]; then
     echo "========== GitHub 容量 =========="
     show_github_capacity
   fi
   if [[ "${SNAPSHOT_MODE:-stop}" == online ]]; then
     warn "当前为 online 快照模式：只保证数据库一致，附件/Send 为尽力而为；生产环境推荐 stop 模式（菜单 [21]）。"
   fi
-  if [[ "$BACKUP_TARGET" == webdav ]]; then
+  if [[ "$BACKUP_TARGET" == webdav || "$BACKUP_TARGET" == both ]]; then
     python3 "$STORAGE_TOOL" list > /dev/null || return 1
     ok "WebDAV 目录读取连接正常。"
-    pause
-    return 0
+    if [[ "$BACKUP_TARGET" == webdav ]]; then pause; return 0; fi
   fi
   make_ssh_command "$GITHUB_SSH_KEY"
   if git ls-remote "$GITHUB_REPO" HEAD >/dev/null; then ok "GitHub SSH 仓库读取连接正常。"; else err "GitHub 仓库连接失败，请检查 Deploy Key 与仓库地址。"; return 1; fi

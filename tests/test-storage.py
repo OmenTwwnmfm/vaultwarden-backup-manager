@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import base64
+from datetime import datetime, timezone
 import hashlib
 import http.server
 import importlib.util
@@ -11,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
 import xml.etree.ElementTree as ET
@@ -605,6 +607,125 @@ class WebDAVTests(unittest.TestCase):
         self.client.upload(archive)
         self.assertEqual(self.client.list_archives(), [ROLLBACK])
         self.client.download(ROLLBACK, self.directory / "download")
+
+    def signed_group(self, days_old=0, *, prefix="vw", signing=None):
+        signing = signing or self.directory / "retention-signing"
+        if not signing.exists():
+            make_signing_fixture(signing)
+        timestamp = time.time() - days_old * 86400
+        stamp = datetime.fromtimestamp(timestamp, timezone.utc).strftime("%Y%m%d-%H%M%S")
+        name = f"{prefix}-{stamp}.tar.gz.age"
+        for member in (name, name.removesuffix(".tar.gz.age") + ".manifest.json.age"):
+            archive = make_pair(self.directory, member)
+            with patch.object(storage, "trusted_file", side_effect=lambda path, **kwargs: path.is_file()):
+                storage.sign_backup(archive, signing)
+            os.utime(archive, (timestamp, timestamp))
+        self.client.upload(self.directory / name)
+        return name
+
+    def prune_groups(self, remote_days=30, local_days=30, minimum=1):
+        with patch.object(storage, "trusted_file", side_effect=lambda path, **kwargs: path.is_file()):
+            self.client.prune(self.directory, remote_days, minimum, local_days=local_days,
+                              pending=self.directory / "pending", signing_directory=self.directory / "retention-signing")
+
+    def test_coordinated_retention_removes_expired_group_from_both_sides(self):
+        expired = self.signed_group(120)
+        latest = self.signed_group()
+        self.prune_groups()
+        for member in storage.members_for(expired):
+            self.assertFalse((self.directory / member).exists())
+            self.assertNotIn(member, self.server.files)
+        for member in storage.members_for(latest):
+            self.assertTrue((self.directory / member).exists())
+            self.assertIn(member, self.server.files)
+
+    def test_local_orphan_expires_after_shorter_remote_retention(self):
+        expired = self.signed_group(45)
+        self.signed_group()
+        self.prune_groups(remote_days=30, local_days=60)
+        self.assertNotIn(expired, self.server.files)
+        self.assertTrue((self.directory / expired).exists())
+        future = time.time() + 365 * 86400
+        with patch.object(storage.time, "time", return_value=future):
+            self.signed_group()
+            self.prune_groups(remote_days=30, local_days=60)
+        self.assertFalse((self.directory / expired).exists())
+
+    def test_remote_orphan_expires_without_a_local_copy(self):
+        expired = self.signed_group(120)
+        for member in storage.members_for(expired):
+            (self.directory / member).unlink()
+        self.signed_group()
+        self.prune_groups()
+        self.assertNotIn(expired, self.server.files)
+
+    def test_retention_preserves_keep_pending_rollback_and_minimum(self):
+        local_keep = self.signed_group(120)
+        remote_keep = self.signed_group(121)
+        pending = self.signed_group(122)
+        rollback = self.signed_group(123, prefix="pre-restore")
+        latest = self.signed_group()
+        (self.directory / (local_keep + ".keep")).touch()
+        self.server.files[remote_keep + ".keep"] = b"keep"
+        queue = self.directory / "pending/webdav"
+        queue.mkdir(parents=True)
+        (queue / pending).touch()
+        self.prune_groups()
+        for name in (local_keep, remote_keep, pending, rollback, latest):
+            self.assertIn(name, self.server.files)
+            self.assertTrue((self.directory / name).exists())
+        unprotected = self.signed_group(124)
+        before = dict(self.server.files)
+        self.prune_groups(minimum=100)
+        self.assertEqual(self.server.files, before)
+        self.assertTrue((self.directory / unprotected).exists())
+
+    def test_retention_refuses_untrusted_corrupt_incomplete_or_stale_replacements(self):
+        expired = self.signed_group(120)
+        latest = self.signed_group()
+        original = dict(self.server.files)
+        untrusted = self.directory / "untrusted"
+        make_signing_fixture(untrusted)
+        for scenario in ("untrusted", "corrupt", "incomplete", "stale"):
+            self.server.files = dict(original)
+            if scenario == "untrusted":
+                for member in (latest, latest.removesuffix(".tar.gz.age") + ".manifest.json.age"):
+                    Path(str(self.directory / member) + ".sha256.sig").unlink()
+                    with patch.object(storage, "trusted_file", side_effect=lambda path, **kwargs: path.is_file()):
+                        storage.sign_backup(self.directory / member, untrusted)
+                    self.server.files[member + ".sha256.sig"] = Path(str(self.directory / member) + ".sha256.sig").read_bytes()
+            elif scenario == "corrupt":
+                self.server.files[latest] += b"corrupt"
+            elif scenario == "incomplete":
+                del self.server.files[latest + ".sha256.sig"]
+            before = dict(self.server.files)
+            with patch.object(storage.time, "time", return_value=time.time() + (365 * 86400 if scenario == "stale" else 0)):
+                self.prune_groups()
+            self.assertEqual(self.server.files, before, scenario)
+            self.assertTrue((self.directory / expired).exists(), scenario)
+
+    def test_retention_disabled_only_prunes_local_with_matching_remote(self):
+        expired = self.signed_group(120)
+        self.prune_groups(remote_days=0)
+        self.assertIn(expired, self.server.files)
+        self.assertFalse((self.directory / expired).exists())
+
+    def test_retention_disabled_honors_remote_keep_on_any_group_member(self):
+        expired = self.signed_group(120)
+        manifest = storage.members_for(expired)[2]
+        self.server.files[manifest + ".keep"] = b"keep"
+        self.prune_groups(remote_days=0)
+        for member in storage.members_for(expired):
+            self.assertTrue((self.directory / member).exists())
+
+    def test_retention_network_failure_does_not_delete_local(self):
+        expired = self.signed_group(120)
+        self.signed_group()
+        before = dict(self.server.files)
+        self.server.redirect = True
+        self.prune_groups()
+        self.assertEqual(self.server.files, before)
+        self.assertTrue((self.directory / expired).exists())
 
 
 if __name__ == "__main__":

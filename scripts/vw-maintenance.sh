@@ -65,7 +65,7 @@ show_operational_status() {
     key=$(find "$state_dir/rejected" -type f -name 'vw-*.tar.gz.age' -printf '.' | wc -c)
     if (( key > 0 )); then printf '超出单文件上限、不再重试的备份：%s（请改用 WebDAV 主目标）\n' "$key"; fi
   fi
-  if [[ "${BACKUP_TARGET:-}" == github || "${SECONDARY_TARGET:-none}" == github ]]; then
+  if [[ "${BACKUP_TARGET:-}" == github || "${BACKUP_TARGET:-}" == both || "${SECONDARY_TARGET:-none}" == github ]]; then
     show_github_capacity
   fi
   if python3 "$STORAGE_TOOL" check-signing >/dev/null 2>&1; then

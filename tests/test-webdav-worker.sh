@@ -36,6 +36,7 @@ vw_require_single_data_mount() { return 0; }
 vw_notify() { return 0; }
 vw_format_bytes() { printf '%s bytes' "$1"; }
 COMMON
+sed -n '/^vw_timeout() {/,/^}/p; /^vw_docker() {/,/^}/p' "$ROOT/scripts/vw-common.sh" >> "$TMP/common.sh"
 cat > "$TMP/bin/docker" <<'DOCKER'
 #!/usr/bin/env bash
 [[ "$1" == start ]] || exit 1
@@ -75,7 +76,7 @@ case "$1" in
         printf 'upload\n' >> "$VW_TEST_ROOT/order"
         [[ "${VW_TEST_UPLOAD_FAIL:-0}" == 0 ]] || exit 1
         ;;
-      prune-local) ;;
+      prune-local|prune-webdav) ;;
       *) exit 1 ;;
     esac
     ;;
@@ -93,7 +94,7 @@ MKTEMP
 chmod +x "$TMP/bin/"*
 PATH="$TMP/bin:$PATH"
 export PATH
-for outcome in success failed online dual; do
+for outcome in success failed online dual both-failed both-success both-scheduled github-failed single-override; do
   mkdir -p "$TMP/$outcome/backups" "$TMP/$outcome/state"
   : > "$TMP/order"
   {
@@ -110,26 +111,44 @@ for outcome in success failed online dual; do
       VW_TEST_UPLOAD_FAIL=0
       expected_status=success
       ;;
-    dual)
-      dual_repo="$TMP/dual/git-worktree"
-      dual_remote="$TMP/dual/remote.git"
+    dual|both-failed|both-success|both-scheduled|github-failed|single-override)
+      dual_repo="$TMP/$outcome/git-worktree"
+      dual_remote="$TMP/$outcome/remote.git"
       git init --quiet --bare --initial-branch=main "$dual_remote"
       git init --quiet --initial-branch=main "$dual_repo"
       git -C "$dual_repo" config user.name Tester
       git -C "$dual_repo" config user.email test@example.invalid
       git -C "$dual_repo" remote add origin "$dual_remote"
-      touch "$TMP/dual/deploy-key"
+      touch "$TMP/$outcome/deploy-key"
       dual_origin=$(git -C "$dual_repo" remote get-url origin)
-      printf 'GITHUB_REPO=%q\nREPO_DIR=%q\nGITHUB_SSH_KEY=%q\nGITHUB_BRANCH=main\nSECONDARY_TARGET=webdav\n' "$dual_origin" "$dual_repo" "$TMP/dual/deploy-key" >> "$TMP/config"
+      printf 'GITHUB_REPO=%q\nREPO_DIR=%q\nGITHUB_SSH_KEY=%q\nGITHUB_BRANCH=main\nSECONDARY_TARGET=webdav\n' "$dual_origin" "$dual_repo" "$TMP/$outcome/deploy-key" >> "$TMP/config"
       primary=github
       expected_status=success
+      if [[ "$outcome" == both-* || "$outcome" == github-failed ]]; then
+        primary=both
+        expected_status=failed
+        case "$outcome" in
+          both-success|both-scheduled) VW_TEST_UPLOAD_FAIL=0; expected_status=success ;;
+          github-failed)
+            VW_TEST_UPLOAD_FAIL=0
+            git -C "$dual_repo" remote set-url origin "$TMP/missing-remote.git"
+            printf 'GITHUB_REPO=%q\nGIT_PUSH_RETRIES=1\n' "$TMP/missing-remote.git" >> "$TMP/config"
+            ;;
+        esac
+      fi
       ;;
   esac
+  arguments=("$primary")
+  [[ "$outcome" != dual ]] || arguments=()
+  if [[ "$outcome" == both-scheduled ]]; then
+    printf 'BACKUP_TARGET=both\nPRIMARY_TARGET=both\nSECONDARY_TARGET=none\n' >> "$TMP/config"
+    arguments=()
+  fi
   result=0
   VW_CONFIG_FILE="$TMP/config" VW_COMMON_LIB="$TMP/common.sh" \
   VW_MANIFEST_TOOL="$ROOT/scripts/vw-manifest.py" VW_STATE_DIR="$TMP/$outcome/state" \
   VW_LOG_FILE="$TMP/$outcome/log" VW_LOCK_FILE="$TMP/operation.lock" \
-  VW_RUN_ID="webdav-$outcome" bash "$ROOT/scripts/vw-backup.sh" "$primary" || result=$?
+  VW_RUN_ID="webdav-$outcome" bash "$ROOT/scripts/vw-backup.sh" "${arguments[@]}" || result=$?
   [[ "$expected_status" != success || "$result" == 0 ]] || { cat "$TMP/$outcome/log"; exit 1; }
   [[ "$expected_status" != failed || "$result" != 0 ]] || exit 1
   grep -Fxq "STATUS=$expected_status" "$TMP/$outcome/state/last-result.env"
@@ -141,11 +160,17 @@ for outcome in success failed online dual; do
   [[ "$(find "$TMP/$outcome/backups" -type f | wc -l)" -eq 6 ]]
   if [[ "$outcome" == online ]]; then
     [[ "$(tr '\n' ' ' < "$TMP/order")" == 'healthy upload ' ]]
+  elif [[ "$outcome" == single-override ]]; then
+    [[ "$(tr '\n' ' ' < "$TMP/order")" == 'stop start healthy ' ]]
   else
     [[ "$(tr '\n' ' ' < "$TMP/order")" == 'stop start healthy upload ' ]]
   fi
-  if [[ "$outcome" == failed || "$outcome" == dual ]]; then
+  if [[ "$outcome" == failed || "$outcome" == both-failed || "$outcome" == dual ]]; then
     compgen -G "$TMP/$outcome/state/pending/webdav/vw-*.tar.gz.age" >/dev/null
+  elif [[ "$outcome" == github-failed ]]; then
+    grep -Fxq 'REMOTE_VERIFIED_GITHUB=false' "$TMP/$outcome/state/last-result.env"
+    grep -Fxq 'REMOTE_VERIFIED_WEBDAV=true' "$TMP/$outcome/state/last-result.env"
+    compgen -G "$TMP/$outcome/state/pending/github/vw-*.tar.gz.age" >/dev/null
   else
     [[ -z "$(find "$TMP/$outcome/state/pending" -type f -print)" ]]
   fi
@@ -158,9 +183,17 @@ for outcome in success failed online dual; do
     VW_TEST_UPLOAD_FAIL=0 VW_CONFIG_FILE="$TMP/config" VW_COMMON_LIB="$TMP/common.sh" \
     VW_MANIFEST_TOOL="$ROOT/scripts/vw-manifest.py" VW_STATE_DIR="$TMP/dual/state" \
     VW_LOG_FILE="$TMP/dual/retry.log" VW_LOCK_FILE="$TMP/operation.lock" \
-    VW_RUN_ID=dual-retry bash "$ROOT/scripts/vw-backup.sh" github || { cat "$TMP/dual/retry.log"; exit 1; }
+    VW_RUN_ID=dual-retry bash "$ROOT/scripts/vw-backup.sh" || { cat "$TMP/dual/retry.log"; exit 1; }
     [[ "$(tr '\n' ' ' < "$TMP/order")" == 'stop start healthy upload upload ' ]]
     [[ -z "$(find "$TMP/dual/state/pending" -type f -print)" ]]
+  fi
+  if [[ "$outcome" == both-success || "$outcome" == both-scheduled ]]; then
+    grep -Fxq 'REMOTE_VERIFIED_GITHUB=true' "$TMP/$outcome/state/last-result.env"
+    grep -Fxq 'REMOTE_VERIFIED_WEBDAV=true' "$TMP/$outcome/state/last-result.env"
+    [[ "$(git -C "$dual_remote" ls-tree --name-only main | wc -l)" -eq 6 ]]
+    for snapshot in "$TMP/$outcome/backups/"*; do
+      git -C "$dual_remote" show "main:${snapshot##*/}" | cmp - "$snapshot"
+    done
   fi
 done
 echo "PASS: WebDAV worker needs no GitHub credentials, restores service before upload, and retains snapshots on failure"

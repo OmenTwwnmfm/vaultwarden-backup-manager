@@ -10,7 +10,7 @@
 ![Deploy](https://img.shields.io/badge/deploy-1Panel%20%7C%20Compose%20%7C%20Docker-1677ff)
 ![Encryption](https://img.shields.io/badge/encryption-age-16a34a)
 ![Scheduler](https://img.shields.io/badge/scheduler-systemd-6d28d9)
-[![Version](https://img.shields.io/badge/version-1.6.7-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.6.7)
+[![Version](https://img.shields.io/badge/version-1.7.0-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.7.0)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Tests](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/actions/workflows/ci.yml/badge.svg)
 
@@ -28,7 +28,7 @@
 
 > **源码仓库与备份存储必须分离。** 本仓库仅放项目代码和文档。GitHub 备份目标须使用独立 Private 仓库，WebDAV 须使用专用目录。不要把数据库、附件、age 私钥、SSH 私钥、WebDAV 凭据、真实配置或其他秘密提交到源码仓库。
 
-**当前版本：[`v1.6.7`](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.6.7)。** 加强数据挂载检查、中断恢复、明文暂存与 GitHub 补传；当前快照优先上传。升级后运行 `[22]` 同步后台脚本，在线备份和正式恢复须有足够的 `/dev/shm` tmpfs 空间。详见[更新日志](CHANGELOG.md)和[生产验收记录](docs/生产验收-2026-12-03.md)。
+**v1.7.0：双目标备份与生产安全复核。** `[02]` 与 `[14]` 支持 GitHub + WebDAV 双目标，共用一次加密快照，两端都核验成功才报告成功；修复超时、预检结果、WebDAV 过期清理和演练镜像固定。升级后运行 `[22]` 同步后台脚本，并重新运行 `[14]` 写入有界的 systemd 服务配置。详见[更新日志](CHANGELOG.md)和[本轮验收记录与适用边界](docs/生产验收-2026-12-05.md)。
 
 ## 主菜单预览
 
@@ -63,7 +63,7 @@ sudo bash ./run.sh
 - 恢复前的回滚快照与后续新备份均由本机现有签名密钥签名。恢复不会更换该密钥，也不会自动触发新的常规备份。
 - `[03]` 显示密钥和可信签名者名单的路径及文件状态。各文件的保存方式及三种恢复来源所需文件见[备份签名与迁移](docs/完整使用手册.md#备份签名与迁移)。
 - 本地自动清理前核对远端副本。菜单 `[10]` 删除 GitHub 文件后保留本地备份，可用 `[11]` 单独清理。
-- `PRIMARY_TARGET` 和可选的 `SECONDARY_TARGET` 共用一次快照。先上传本次快照，再补传历史积压；本次上传失败的目标留队，下一次运行重试。
+- `[02]` / `[14]` 可选 `github`、`webdav` 或 `both`（双目标）；`both` 两端都须核验成功，单侧失败则整体失败，已成功副本保留，失败侧留队。旧配置 `PRIMARY_TARGET` + `SECONDARY_TARGET` 仍保留主成功、次失败告警的兼容语义；若要强制两端成功，改选 `both`。
 - `vbm status` 显示快照、远端核验和演练记录。菜单 `[23]` 跟踪源码仓库的 `main` 分支。
 - 菜单 `[24]` 或 `vbm uninstall` 按类别卸载；删除前分别说明用途，每类一次确认即可删除该类全部文件，其他类别可选择保留以便重装复用。Vaultwarden 容器、`/data` 和远端仓库始终不由卸载处理。
 
@@ -89,7 +89,7 @@ WebDAV 使用已有 age 公钥加密完整 `/data` 和部署清单。备份只�
 
 本地默认目录为 `/var/backups/vaultwarden`。`vw-*.tar.gz.age` 是常规数据备份，`pre-restore-*.tar.gz.age` 是恢复前数据快照，`.manifest.json.age` 是加密部署清单。`.sha256` 和 `.sha256.sig` 分别保存校验值和签名。可在 `[11]` 清理本地副本。
 
-本地删除持有备份共用锁，检查保护标记、目录重叠并要求确认。过期清理保留 `pre-restore-*`、`.keep` 和待补传的备份组，并在删除前核验完整副本。WebDAV 远端保留可在 `[21]` 配置，默认关闭。
+本地删除持有备份共用锁，检查保护标记、目录重叠并要求确认。过期清理保留 `pre-restore-*`、`.keep` 和待补传的备份组。WebDAV 远端保留默认关闭；开启后先确认足量较新的完整可信备份，再协同清理过期组，允许过期旧组最终在两端都被删除，不保证永久保留每份历史快照。未能建立可信保留集时不清理。详见手册的保留设置。
 
 ### 性能监控与执行耗时分析
 

@@ -7,6 +7,7 @@ run_backup_now() {
   local target="${1:-}"
   load_config || return 1
   target="${target:-$BACKUP_TARGET}"
+  validate_backup_target "$target" || return 1
   # Interactive/manual backup should execute the worker from the currently
   # checked-out project, not a possibly stale copy installed by an older menu
   # release. systemd continues to use /usr/local/sbin/vw-backup.sh, which is
@@ -39,8 +40,23 @@ run_backup_now() {
 manual_backup_menu() {
   load_config || return 1
   local target
-  read_choice target "立即备份目标（github / webdav；0 返回）" "${BACKUP_TARGET:-github}" github webdav || return 0
+  read_choice target "立即备份目标（github / webdav / both 双目标；0 返回）" "${BACKUP_TARGET:-github}" github webdav both || return 0
   run_backup_now "$target"
+}
+
+validate_backup_target() {
+  local target="$1" webdav_check=list
+  [[ "$target" == github || "$target" == webdav || "$target" == both ]] || { err "备份目标无效：$target"; return 1; }
+  if [[ "$target" == github || "$target" == both ]]; then
+    [[ -n "${GITHUB_REPO:-}" && -f "${GITHUB_SSH_KEY:-}" && -d "${REPO_DIR:-}/.git" ]] || {
+      err "GitHub 仓库、SSH 私钥或本地工作目录未配置；请先运行 [01]。"
+      return 1
+    }
+  fi
+  if [[ "$target" == webdav || "$target" == both ]]; then
+    [[ "$target" != both ]] || webdav_check=location
+    python3 "$STORAGE_TOOL" "$webdav_check" >/dev/null || { err "WebDAV 配置或连接检查失败，请先运行 [12] 检查配置。"; return 1; }
+  fi
 }
 
 manage_backup_history() {

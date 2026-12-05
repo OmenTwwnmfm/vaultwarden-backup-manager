@@ -513,32 +513,85 @@ class WebDAV:
         matches = (name for name in names if name.endswith(suffix) and name + ".sha256" in names)
         return sorted(matches, key=lambda name: re.search(r"\d{8}-\d{6}", name)[0], reverse=True)
 
-    def prune(self, local_directory, days, minimum, pending=None):
-        if days == 0:
-            return
-        if days < 0 or minimum < 1:
+    def verify_retention_group(self, name, names, signing_directory):
+        members = members_for(name)
+        if not all(member in names for member in members):
+            raise ValueError("远端备份组不完整")
+        signers = Path(signing_directory) / "allowed_signers"
+        if not trusted_file(signers):
+            raise ValueError("无法确认远端保留所需的签名信任")
+        with tempfile.TemporaryDirectory(prefix="vw-retention-") as temporary:
+            for member in (members[0], members[2]):
+                checksum = self.small_request("GET", member + ".sha256")
+                expected = checksum_value(checksum, member)
+                signature = Path(temporary) / (member + ".sig")
+                signature.write_bytes(self.small_request("GET", member + ".sha256.sig"))
+                if not check_payload_signature(checksum, signature, signers):
+                    raise ValueError("远端备份签名不可信")
+                if self.remote_digest(member) != expected:
+                    raise ValueError("远端备份内容不匹配")
+
+    def prune(self, local_directory, days, minimum, pending=None, *, local_days=None, signing_directory=SIGNING_DIRECTORY):
+        if days < 0 or minimum < 1 or (local_days is not None and local_days < 1):
             raise ValueError("WebDAV 保留配置无效")
+        local_directory = Path(local_directory)
+        if days == 0:
+            if local_days is not None:
+                names = self.list_members()
+                def remote_replica(path):
+                    name = MEMBER_PATTERN.fullmatch(path.name)[1] + ".tar.gz.age"
+                    return not any(member + ".keep" in names for member in members_for(name)) and path.name in names and file_digest(path) == self.remote_digest(path.name)
+                prune_local(local_directory, local_days, replica=remote_replica, pending=pending)
+            return
         names = self.list_members()
         archives = sorted(
             (name for name in names if name.startswith("vw-") and ARCHIVE_PATTERN.fullmatch(name) and name + ".sha256" in names),
             reverse=True,
         )
-        cutoff = time.time() - days * 86400
-        for name in archives[minimum:]:
+        cutoff = time.time() - (days + 1) * 86400
+        verified = []
+        for name in archives:
+            try:
+                self.verify_retention_group(name, names, signing_directory)
+                verified.append(name)
+            except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError):
+                continue
+            if len(verified) >= minimum:
+                break
+        if len(verified) < minimum:
+            print("WebDAV 清理跳过：不足最少数量的完整可信备份。", file=sys.stderr)
+            return
+        newest_stamp = re.search(r"\d{8}-\d{6}", verified[0])[0]
+        if datetime.strptime(newest_stamp, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp() < cutoff:
+            print("WebDAV 清理跳过：没有保留期内的完整可信备份。", file=sys.stderr)
+            return
+        protected = set(verified)
+        for name in archives:
             members = members_for(name)
-            if queued(pending, name) or any(member + ".keep" in names for member in members):
+            if name in protected or name >= verified[-1] or queued(pending, name) or any(member + ".keep" in names or os.path.lexists(local_directory / (member + ".keep")) for member in members):
                 continue
             stamp = re.search(r"\d{8}-\d{6}", name)[0]
-            if datetime.strptime(stamp, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp() >= cutoff - 86400:
+            if datetime.strptime(stamp, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp() >= cutoff:
                 continue
-            remote_members = [member for member in members if member in names]
             try:
-                if not all(regular_file(local_directory / member) and file_digest(local_directory / member) == self.remote_digest(member) for member in remote_members):
-                    continue
+                self.verify_retention_group(name, names, signing_directory)
                 self.delete_remote(name)
+                names.difference_update(members)
                 print(f"WebDAV 已清理：{name}")
-            except (OSError, ValueError, http.client.HTTPException):
-                print(f"WebDAV 清理失败，保留本地副本：{name}", file=sys.stderr)
+            except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError):
+                print(f"WebDAV 清理未完成，停止删除该组剩余文件：{name}", file=sys.stderr)
+        if local_days is not None:
+            def replica_check(path):
+                name = MEMBER_PATTERN.fullmatch(path.name)[1] + ".tar.gz.age"
+                members = members_for(name)
+                if any(member + ".keep" in names for member in members):
+                    return False
+                if path.name in names:
+                    return file_digest(path) == self.remote_digest(path.name)
+                stamp = re.search(r"\d{8}-\d{6}", name)[0]
+                expired = datetime.strptime(stamp, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp() < cutoff
+                return expired and name < verified[-1] and name not in protected
+            prune_local(local_directory, local_days, replica=replica_check, pending=pending)
 
     def remote_digest(self, name):
         connection, response = self.request("GET", name)
@@ -877,6 +930,7 @@ def main():
     remote_prune.add_argument("days", type=int)
     remote_prune.add_argument("minimum", type=int)
     remote_prune.add_argument("--pending", type=Path)
+    remote_prune.add_argument("--local-days", type=int)
     commands.add_parser("init-signing")
     commands.add_parser("check-signing").add_argument("--deploy-key")
     commands.add_parser("sign").add_argument("path", type=Path)
@@ -972,7 +1026,7 @@ def main():
             client.delete_remote(args.name)
             print("WebDAV 备份组已删除")
         elif args.command == "prune-webdav":
-            client.prune(args.directory, args.days, args.minimum, args.pending)
+            client.prune(args.directory, args.days, args.minimum, args.pending, local_days=args.local_days, signing_directory=args.signing_dir)
         elif args.command == "download":
             print(client.download(args.name, args.directory, args.min_free_mb))
         elif args.command == "download-manifest":

@@ -39,8 +39,10 @@ vw_require_single_data_mount() { return 0; }
 vw_notify() { printf '%s\n' "$2" >> "$VW_TEST_ROOT/notifications"; }
 vw_format_bytes() { printf '%s bytes' "$1"; }
 COMMON
+sed -n '/^vw_timeout() {/,/^}/p; /^vw_docker() {/,/^}/p' "$ROOT/scripts/vw-common.sh" >> "$TMP/common.sh"
 cat > "$TMP/bin/docker" <<'DOCKER'
 #!/usr/bin/env bash
+[[ "${VW_TEST_BLOCK:-}" != start ]] || sleep 10
 [[ "$1" == start ]]
 DOCKER
 cat > "$TMP/bin/age" <<'AGE'
@@ -51,6 +53,7 @@ if [[ $# == 5 ]]; then cat "$5" >> "$4"; else cat >> "$4"; fi
 AGE
 cat > "$TMP/bin/tar" <<'TAR'
 #!/usr/bin/env bash
+[[ "${VW_TEST_BLOCK:-}" != tar ]] || sleep 10
 "$VW_TEST_REAL_TAR" "$@"
 rc=$?
 count=$(cat "$VW_TEST_ROOT/tar-count" 2>/dev/null || echo 0)
@@ -63,6 +66,7 @@ exit "$rc"
 TAR
 cat > "$TMP/bin/sqlite3" <<'SQLITE'
 #!/usr/bin/env bash
+[[ "${VW_TEST_BLOCK:-}" != sqlite ]] || sleep 10
 if [[ "${3:-}" == '.timeout 10000' ]]; then
   destination="${4#.backup \'}"
   destination="${destination%\'}"
@@ -82,7 +86,7 @@ cat > "$TMP/bin/python3" <<'PYTHON'
 case "$1" in
   *vw-storage.py)
     case "$2" in
-      check-signing|verify-signature|prune-local) ;;
+      check-signing|verify-signature|prune-local|prune-webdav) ;;
       sign) printf 'mock signature\n' > "$3.sha256.sig" ;;
       upload) [[ "${VW_TEST_UPLOAD_FAIL:-0}" == 0 ]] || exit 1 ;;
       *) exit 1 ;;
@@ -173,5 +177,18 @@ run_worker alerts webdav alerts-3 || fail "recovery run failed"
 [[ ! -e "$TMP/alerts/state/alerts/backup-overdue-webdav" ]] || fail "recovered alert was not re-armed"
 grep -Fq 'INFO: alert already sent within the last 24 hours' "$TMP/alerts/log" || fail "suppression was not logged"
 unset VW_EXECUTION_MODE
+
+for blocked in sqlite tar start; do
+  write_config "timeout-$blocked" 'DOCKER_TIMEOUT_SECONDS=1' 'SQLITE_TIMEOUT_SECONDS=1' 'SNAPSHOT_TIMEOUT_SECONDS=1'
+  LOG="$TMP/timeout-$blocked/log"
+  if VW_TEST_BLOCK="$blocked" run_worker "timeout-$blocked" webdav "timeout-$blocked"; then fail "$blocked timeout was accepted"; fi
+  grep -Fxq 'STATUS=failed' "$TMP/timeout-$blocked/state/last-result.env" || fail "$blocked timeout not recorded"
+  if [[ "$blocked" == start ]]; then
+    grep -Fxq 'SERVICE_RESTORED=false' "$TMP/timeout-$blocked/state/last-result.env" || fail 'blocked recovery incorrectly reported healthy'
+    grep -Fq 'attempting to restart' "$LOG" || fail 'start timeout did not attempt recovery'
+  else
+    grep -Fxq 'SERVICE_RESTORED=true' "$TMP/timeout-$blocked/state/last-result.env" || fail "$blocked timeout failed to recover service"
+  fi
+done
 
 echo "PASS: online tar retry, GitHub oversize rejection, and deduplicated post-run alerts"

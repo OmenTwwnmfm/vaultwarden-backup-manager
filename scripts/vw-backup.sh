@@ -59,6 +59,7 @@ SERVICE_RESTORED=false
 REMOTE_VERIFIED=false
 REMOTE_VERIFIED_GITHUB=false
 REMOTE_VERIFIED_WEBDAV=false
+REQUESTED_TARGET="${1:-}"
 CONTAINER="unknown"
 DATA_DIR="unknown"
 FILENAME="unknown"
@@ -93,7 +94,7 @@ write_result() {
     printf 'REMOTE_VERIFIED=%q\n' "$REMOTE_VERIFIED"
     printf 'REMOTE_VERIFIED_GITHUB=%q\n' "$REMOTE_VERIFIED_GITHUB"
     printf 'REMOTE_VERIFIED_WEBDAV=%q\n' "$REMOTE_VERIFIED_WEBDAV"
-    printf 'BACKUP_TARGET=%q\n' "${UPLOAD_TARGET:-${BACKUP_TARGET:-github}}"
+    printf 'BACKUP_TARGET=%q\n' "${REQUESTED_TARGET:-${BACKUP_TARGET:-github}}"
     printf 'REASON=%q\n' "$reason"
   } > "$tmp"
   chmod 600 "$tmp" || { rm -f -- "$tmp"; return 1; }
@@ -117,19 +118,23 @@ if ! flock -n 9; then
   exit 75
 fi
 
-[[ -f "$CONFIG_FILE" ]] || { echo "ERROR: Missing config: $CONFIG_FILE"; exit 1; }
-[[ -f "$COMMON_LIB" ]] || { echo "ERROR: Missing common library: $COMMON_LIB"; exit 1; }
-vw_require_secure_config "$CONFIG_FILE" || exit 1
-# shellcheck disable=SC1090
-source "$CONFIG_FILE"
-
 notify_preflight_failure() {
   local status=$?
   if (( status != 0 )); then
+    write_result failed "preflight failed (exit $status)" || echo "ERROR: Could not record preflight failure."
     vw_notify failure "Vaultwarden backup FAILED on $(hostname): preflight failed (exit $status). See /var/log/vaultwarden-backup.log." || true
   fi
 }
 trap notify_preflight_failure EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+write_result running "preflight started" || exit 1
+
+[[ -f "$CONFIG_FILE" ]] || { echo "ERROR: Missing config: $CONFIG_FILE"; exit 1; }
+vw_require_secure_config "$CONFIG_FILE" || exit 1
+# shellcheck disable=SC1090
+source "$CONFIG_FILE"
 
 # Backward-compatible defaults for configs created by older releases.
 SYSTEMD_TIME="${SYSTEMD_TIME:-*-*-* 05:20:00}"
@@ -141,12 +146,15 @@ NOTIFY_METHOD="${NOTIFY_METHOD:-none}"
 NOTIFY_ON_SUCCESS="${NOTIFY_ON_SUCCESS:-true}"
 NOTIFY_ON_FAILURE="${NOTIFY_ON_FAILURE:-true}"
 BACKUP_TARGET="${PRIMARY_TARGET:-${BACKUP_TARGET:-github}}"
-UPLOAD_TARGET="${1:-$BACKUP_TARGET}"
+REQUESTED_TARGET="${1:-$BACKUP_TARGET}"
+UPLOAD_TARGET="$REQUESTED_TARGET"
 SECONDARY_TARGET="${SECONDARY_TARGET:-none}"
+[[ $# == 0 ]] || SECONDARY_TARGET=none
+if [[ "$REQUESTED_TARGET" == both ]]; then UPLOAD_TARGET=github; SECONDARY_TARGET=webdav; fi
 SNAPSHOT_MODE="${SNAPSHOT_MODE:-stop}"
 [[ "$SECONDARY_TARGET" == none || "$SECONDARY_TARGET" == github || "$SECONDARY_TARGET" == webdav ]] || exit 2
 [[ "$SNAPSHOT_MODE" == stop || "$SNAPSHOT_MODE" == online ]] || exit 2
-[[ "$UPLOAD_TARGET" == github || "$UPLOAD_TARGET" == webdav ]] || { echo "ERROR: Backup target must be github or webdav."; exit 2; }
+[[ "$UPLOAD_TARGET" == github || "$UPLOAD_TARGET" == webdav ]] || { echo "ERROR: Backup target must be github, webdav or both."; exit 2; }
 REPO_DIR="${REPO_DIR:-/opt/vw-github-repo}"
 MAX_FILE_MIB="${MAX_FILE_MIB:-90}"
 
@@ -162,6 +170,13 @@ python3 "$STORAGE_TOOL" check-signing --deploy-key "${GITHUB_SSH_KEY:-}" || exit
 [[ "$MAX_FILE_MIB" =~ ^[0-9]+$ ]] && (( MAX_FILE_MIB >= 1 && MAX_FILE_MIB <= 95 )) || { echo "ERROR: MAX_FILE_MIB must be 1..95."; exit 1; }
 [[ "$MIN_FREE_MB" =~ ^[0-9]+$ ]] || { echo "ERROR: MIN_FREE_MB must be an integer."; exit 1; }
 [[ "$GIT_PUSH_RETRIES" =~ ^[0-9]+$ ]] && (( GIT_PUSH_RETRIES >= 1 && GIT_PUSH_RETRIES <= 10 )) || { echo "ERROR: GIT_PUSH_RETRIES must be 1..10."; exit 1; }
+DOCKER_TIMEOUT_SECONDS="${DOCKER_TIMEOUT_SECONDS:-45}"
+SQLITE_TIMEOUT_SECONDS="${SQLITE_TIMEOUT_SECONDS:-120}"
+SNAPSHOT_TIMEOUT_SECONDS="${SNAPSHOT_TIMEOUT_SECONDS:-900}"
+HEALTH_TIMEOUT_SECONDS="${HEALTH_TIMEOUT_SECONDS:-120}"
+for var in DOCKER_TIMEOUT_SECONDS SQLITE_TIMEOUT_SECONDS SNAPSHOT_TIMEOUT_SECONDS HEALTH_TIMEOUT_SECONDS; do
+  [[ "${!var}" =~ ^[1-9][0-9]{0,4}$ ]] || { echo "ERROR: $var must be 1..99999 seconds."; exit 2; }
+done
 
 VW_PERF_FILE="${VW_PERF_FILE:-/var/lib/vaultwarden-backup/performance.tsv}"
 export VW_PERF_FILE
@@ -224,17 +239,22 @@ check_backup_ages() {
   esac
   [[ "$hours" =~ ^[1-9][0-9]{0,4}$ && "$days" =~ ^[1-9][0-9]{0,3}$ ]] || return 0
   now=$(date +%s)
-  if [[ -f "$STATE_DIR/verified-$BACKUP_TARGET" ]]; then
-    clear_alert "never-verified-$BACKUP_TARGET"
-    timestamp=$(stat -c %Y "$STATE_DIR/verified-$BACKUP_TARGET")
-    if (( now - timestamp > hours * 3600 )); then
-      alert_once "backup-overdue-$BACKUP_TARGET" "Vaultwarden: $BACKUP_TARGET backup verification is overdue."
+  local monitored_target
+  local -a monitored_targets=("$BACKUP_TARGET")
+  [[ "$BACKUP_TARGET" != both ]] || monitored_targets=(github webdav)
+  for monitored_target in "${monitored_targets[@]}"; do
+    if [[ -f "$STATE_DIR/verified-$monitored_target" ]]; then
+      clear_alert "never-verified-$monitored_target"
+      timestamp=$(stat -c %Y "$STATE_DIR/verified-$monitored_target")
+      if (( now - timestamp > hours * 3600 )); then
+        alert_once "backup-overdue-$monitored_target" "Vaultwarden: $monitored_target backup verification is overdue."
+      else
+        clear_alert "backup-overdue-$monitored_target"
+      fi
     else
-      clear_alert "backup-overdue-$BACKUP_TARGET"
+      alert_once "never-verified-$monitored_target" "Vaultwarden: no successful $monitored_target verification has been recorded since upgrading."
     fi
-  else
-    alert_once "never-verified-$BACKUP_TARGET" "Vaultwarden: no successful $BACKUP_TARGET verification has been recorded since upgrading."
-  fi
+  done
   touch -a "$STATE_DIR/monitor-start"
   timestamp=$(stat -c %Y "$STATE_DIR/drill-verified" 2>/dev/null || stat -c %Y "$STATE_DIR/monitor-start")
   if (( now - timestamp > days * 86400 )); then
@@ -254,7 +274,7 @@ check_backup_ages() {
   else
     clear_alert pending-backlog
   fi
-  if [[ "$BACKUP_TARGET" == github || "${SECONDARY_TARGET:-none}" == github ]] && [[ -d "${REPO_DIR:-}/.git" ]] &&
+  if [[ "$BACKUP_TARGET" == github || "$BACKUP_TARGET" == both || "${SECONDARY_TARGET:-none}" == github ]] && [[ -d "${REPO_DIR:-}/.git" ]] &&
     declare -F vw_git_repo_kib >/dev/null && repo_kib=$(vw_git_repo_kib "$REPO_DIR"); then
     if (( repo_kib >= 1024 * 1024 )); then
       alert_once github-repo-size "Vaultwarden: the GitHub backup repository holds $((repo_kib / 1024)) MiB of Git objects. Deleting backups does not shrink Git history; see the manual section on GitHub capacity."
@@ -272,12 +292,12 @@ on_exit() {
     CONTAINER="${VW_DETECTED_CONTAINER:-$CONTAINER}"
     echo "CRITICAL: attempting to restart Vaultwarden after backup error..."
     vw_perf_stage_begin "recovery_container_start_command"
-    if docker start "$CONTAINER" >/dev/null; then
+    if vw_docker start "$CONTAINER" >/dev/null; then
       STOPPED=0
       vw_perf_stage_end success
       vw_perf_stage_begin "recovery_health_check_wait"
       local health_rc=0
-      if wait_container_healthy "$CONTAINER" 120 2 2; then health_rc=0; else health_rc=$?; fi
+      if wait_container_healthy "$CONTAINER" "$HEALTH_TIMEOUT_SECONDS" 2 2; then health_rc=0; else health_rc=$?; fi
       vw_perf_stage_end aggregate
       if (( health_rc == 0 )); then
         VW_CONTAINER_STOPPED_BY_HELPER=0
@@ -320,7 +340,7 @@ on_exit() {
     write_result failed "$FAILURE_REASON" || echo "ERROR: Could not write final run result."
     vw_notify failure "Vaultwarden backup FAILED on $(hostname): $FAILURE_REASON. See /var/log/vaultwarden-backup.log." || true
   elif [[ "${FINAL_STATUS:-failed}" == success ]]; then
-    write_result success "uploaded and $UPLOAD_TARGET remote verified" || echo "ERROR: Could not write final run result."
+    write_result success "uploaded and $REQUESTED_TARGET remote verified" || echo "ERROR: Could not write final run result."
   fi
   check_backup_ages || echo "WARNING: backup age checks did not complete."
   echo "===== Backup finished with exit code $rc ====="
@@ -516,7 +536,7 @@ if [[ "$SNAPSHOT_MODE" == online ]]; then
     ONLINE_REQUIRED_BYTES=$(( ONLINE_REQUIRED_BYTES + WAL_BYTES ))
   fi
   vw_require_free_space "$ONLINE_DIR" "$ONLINE_REQUIRED_BYTES" "在线备份 tmpfs" || { FAILURE_REASON="insufficient tmpfs space for online SQLite snapshot; increase /dev/shm or use stop mode"; exit 1; }
-  if ! sqlite3 -readonly "$DATA_DIR/db.sqlite3" ".timeout 10000" ".backup '$SNAPSHOT_SOURCE/db.sqlite3'"; then
+  if ! vw_timeout "$SQLITE_TIMEOUT_SECONDS" sqlite3 -readonly "$DATA_DIR/db.sqlite3" ".timeout 10000" ".backup '$SNAPSHOT_SOURCE/db.sqlite3'"; then
     FAILURE_REASON="online SQLite .backup snapshot failed (database busy for more than 10s or unreadable)"
     echo "ERROR: $FAILURE_REASON"
     exit 1
@@ -537,7 +557,7 @@ fi
 
 vw_perf_stage_begin "sqlite_quick_check"
 if command -v sqlite3 >/dev/null 2>&1; then
-  SQLITE_RESULT=$(sqlite3 -readonly "$SNAPSHOT_SOURCE/db.sqlite3" 'PRAGMA quick_check;' 2>&1) || { FAILURE_REASON="SQLite quick_check command failed: $SQLITE_RESULT"; echo "ERROR: $FAILURE_REASON"; exit 1; }
+  SQLITE_RESULT=$(vw_timeout "$SQLITE_TIMEOUT_SECONDS" sqlite3 -readonly "$SNAPSHOT_SOURCE/db.sqlite3" 'PRAGMA quick_check;' 2>&1) || { FAILURE_REASON="SQLite quick_check failed or timed out: $SQLITE_RESULT"; echo "ERROR: $FAILURE_REASON"; exit 1; }
   [[ "$SQLITE_RESULT" == "ok" ]] || { FAILURE_REASON="SQLite quick_check failed: $SQLITE_RESULT"; echo "ERROR: $FAILURE_REASON"; exit 1; }
   echo "SQLite quick_check: OK"
   vw_perf_stage_end success "$(stat -c '%s' "$SNAPSHOT_SOURCE/db.sqlite3")"
@@ -553,10 +573,10 @@ create_encrypted_snapshot() {
   local -a pipe_status
   set +e
   if [[ "$SNAPSHOT_MODE" == online ]]; then
-    tar --numeric-owner --exclude='./db.sqlite3' --exclude='./db.sqlite3-*' -czpf - -C "$DATA_DIR" . -C "$SNAPSHOT_SOURCE" db.sqlite3 | age -r "$AGE_RECIPIENT" -o "$OUTPUT"
+    vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" tar --numeric-owner --exclude='./db.sqlite3' --exclude='./db.sqlite3-*' -czpf - -C "$DATA_DIR" . -C "$SNAPSHOT_SOURCE" db.sqlite3 | vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" age -r "$AGE_RECIPIENT" -o "$OUTPUT"
     pipe_status=("${PIPESTATUS[@]}")
   else
-    tar --numeric-owner -czpf - -C "$DATA_DIR" . | age -r "$AGE_RECIPIENT" -o "$OUTPUT"
+    vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" tar --numeric-owner -czpf - -C "$DATA_DIR" . | vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" age -r "$AGE_RECIPIENT" -o "$OUTPUT"
     pipe_status=("${PIPESTATUS[@]}")
   fi
   set -e
@@ -593,7 +613,7 @@ SNAPSHOT_CREATED=true
 SIZE_BYTES=$(stat -c '%s' "$OUTPUT")
 HEADER=$(head -n 1 "$OUTPUT" 2>/dev/null || true)
 [[ "$HEADER" == "age-encryption.org/v1" ]] || { FAILURE_REASON="output is not a valid age file header"; exit 1; }
-(cd "$BACKUP_DIR" && sha256sum "$FILENAME" > "$FILENAME.sha256" && sha256sum -c "$FILENAME.sha256") || { FAILURE_REASON="snapshot SHA256 validation failed"; exit 1; }
+(cd "$BACKUP_DIR" && vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" sha256sum "$FILENAME" > "$FILENAME.sha256" && vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" sha256sum -c "$FILENAME.sha256") || { FAILURE_REASON="snapshot SHA256 validation failed or timed out"; exit 1; }
 LOCAL_VERIFIED=true
 touch "$STATE_DIR/local-snapshot"
 write_result running "encrypted snapshot created and SHA256 verified" || { FAILURE_REASON="could not persist snapshot result state"; exit 1; }
@@ -603,7 +623,7 @@ vw_perf_stage_end success "$SIZE_BYTES"
 if [[ "$STOPPED" == 1 ]]; then
 echo "Encrypted snapshot created. Restarting Vaultwarden before network upload..."
 vw_perf_stage_begin "container_start_command"
-if ! docker start "$CONTAINER" >/dev/null; then FAILURE_REASON="snapshot made but docker start failed"; vw_perf_stage_end failed; exit 1; fi
+if ! vw_docker start "$CONTAINER" >/dev/null; then FAILURE_REASON="snapshot made but docker start failed or timed out"; vw_perf_stage_end failed; exit 1; fi
 STOPPED=0
 VW_CONTAINER_STOPPED_BY_HELPER=0
 vw_perf_stage_end success
@@ -613,7 +633,7 @@ fi
 
 vw_perf_stage_begin "container_health_check_wait"
 health_rc=0
-if wait_container_healthy "$CONTAINER" 120 2 2; then health_rc=0; else health_rc=$?; fi
+if wait_container_healthy "$CONTAINER" "$HEALTH_TIMEOUT_SECONDS" 2 2; then health_rc=0; else health_rc=$?; fi
 vw_perf_stage_end aggregate
 if (( health_rc != 0 )); then FAILURE_REASON="container did not pass active health probes after snapshot"; exit 1; fi
 SERVICE_RESTORED=true
@@ -719,6 +739,11 @@ for queued_target in github webdav; do
     (( queue_rc == 0 || queue_rc == 3 )) || break
   done
 done
+if [[ "$REQUESTED_TARGET" == both && ( "$REMOTE_VERIFIED_GITHUB" != true || "$REMOTE_VERIFIED_WEBDAV" != true ) ]]; then
+  REMOTE_VERIFIED=false
+  FAILURE_REASON="dual-target backup incomplete: github=$REMOTE_VERIFIED_GITHUB webdav=$REMOTE_VERIFIED_WEBDAV; failed uploads retained locally"
+  exit 1
+fi
 if [[ "$REMOTE_VERIFIED" != true ]]; then
   if [[ "${PRIMARY_REJECTED:-false}" == true ]]; then
     FAILURE_REASON="backup exceeds the $UPLOAD_TARGET single-file limit (MAX_FILE_MIB=$MAX_FILE_MIB); not queued for retry, local ciphertext retained, switch the backup target to WebDAV"
@@ -728,18 +753,18 @@ if [[ "$REMOTE_VERIFIED" != true ]]; then
   exit 1
 fi
 if [[ "$UPLOAD_TARGET" == webdav ]]; then
-  python3 "$STORAGE_TOOL" prune-local "$BACKUP_DIR" "$RETENTION_DAYS" --webdav --pending "$STATE_DIR/pending" || echo "WARNING: WebDAV local retention cleanup did not complete."
+  python3 "$STORAGE_TOOL" prune-webdav "$BACKUP_DIR" "${WEBDAV_RETENTION_DAYS:-0}" "${WEBDAV_MIN_KEEP:-7}" --local-days "$RETENTION_DAYS" --pending "$STATE_DIR/pending" || echo "WARNING: WebDAV coordinated retention cleanup did not complete."
 else
   python3 "$STORAGE_TOOL" prune-local "$BACKUP_DIR" "$RETENTION_DAYS" --replica-git "$REPO_DIR" "$current_git_commit" --pending "$STATE_DIR/pending" || echo "WARNING: GitHub local retention cleanup did not complete."
 fi
-if [[ "$REMOTE_VERIFIED_WEBDAV" == true && "${WEBDAV_RETENTION_DAYS:-0}" != 0 ]]; then
+if [[ "$UPLOAD_TARGET" != webdav && "$REMOTE_VERIFIED_WEBDAV" == true && "${WEBDAV_RETENTION_DAYS:-0}" != 0 ]]; then
   python3 "$STORAGE_TOOL" prune-webdav "$BACKUP_DIR" "$WEBDAV_RETENTION_DAYS" "${WEBDAV_MIN_KEEP:-7}" --pending "$STATE_DIR/pending" || echo "WARNING: WebDAV remote retention cleanup did not complete."
 fi
 # shellcheck disable=SC2034 # 由 vw-common.sh 的 vw_perf_append_row 跨文件读取
 VW_PERF_ARTIFACT_BYTES="$SIZE_BYTES"
 
 FINAL_STATUS="success"; FAILURE_REASON=""
-SUMMARY="Vaultwarden backup SUCCESS on $(hostname). Container: $CONTAINER. File: $FILENAME. Size: $(vw_format_bytes "$SIZE_BYTES"). $UPLOAD_TARGET remote verified."
+SUMMARY="Vaultwarden backup SUCCESS on $(hostname). Container: $CONTAINER. File: $FILENAME. Size: $(vw_format_bytes "$SIZE_BYTES"). Target=$REQUESTED_TARGET GitHub=$REMOTE_VERIFIED_GITHUB WebDAV=$REMOTE_VERIFIED_WEBDAV."
 echo "$SUMMARY"
 echo "Manifest: $MANIFEST_FILENAME"
 echo "Finished: $(date '+%F %T %Z')"

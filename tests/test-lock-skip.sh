@@ -16,6 +16,8 @@ vw_atomic_replace() { mv -- "$1" "$2"; }
 FAKECOMMON
 
 run_id="lock-test-$$"
+printf 'STATUS=success\nRUN_ID=previous\n' > "$TMP/state/last-result.env"
+cp "$TMP/state/last-result.env" "$TMP/previous-result"
 set +e
 PATH="$TMP/bin:$PATH" \
 VW_RUN_ID="$run_id" \
@@ -30,5 +32,5 @@ set -e
 [[ "$result" -eq 75 ]] || { echo "FAIL: expected busy exit 75, got $result" >&2; exit 1; }
 grep -Fxq 'STATUS=skipped' "$TMP/state/runs/$run_id.env"
 grep -Fxq "RUN_ID=$run_id" "$TMP/state/runs/$run_id.env"
-[[ ! -e "$TMP/state/last-result.env" ]] || { echo "FAIL: busy run overwrote the last completed result" >&2; exit 1; }
+cmp "$TMP/previous-result" "$TMP/state/last-result.env" || { echo "FAIL: busy run overwrote the last completed result" >&2; exit 1; }
 echo "PASS: lock contention returns 75 and records a run-scoped skipped result"

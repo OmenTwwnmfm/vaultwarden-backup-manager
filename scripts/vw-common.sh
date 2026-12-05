@@ -6,6 +6,78 @@ vw_error() { printf '[错误] %s\n' "$*" >&2; }
 vw_info()  { printf '[信息] %s\n' "$*"; }
 vw_ok()    { printf '[完成] %s\n' "$*"; }
 
+vw_timeout() {
+  if [[ "$OSTYPE" != linux* ]]; then
+    timeout --signal=TERM --kill-after=0.1s "${1}s" "${@:2}"
+    return
+  fi
+  python3 -c '
+import os
+import signal
+import subprocess
+import sys
+
+process = None
+def stop(signum, frame):
+    if process is not None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    raise SystemExit(128 + signum)
+
+for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, stop)
+try:
+    process = subprocess.Popen(sys.argv[2:], start_new_session=True)
+    try:
+        status = process.wait(timeout=float(sys.argv[1]))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        status = 124
+    sys.exit(status if status >= 0 else 128 - status)
+except OSError as error:
+    print("Bounded command failed:", type(error).__name__, file=sys.stderr)
+    sys.exit(125)
+finally:
+    if process is not None and process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+' "$@"
+}
+
+vw_docker() {
+  vw_timeout "${DOCKER_TIMEOUT_SECONDS:-45}" docker "$@"
+}
+
+vw_deadline_now_ms() {
+  local uptime_seconds uptime_fraction
+  if [[ "$OSTYPE" == linux* && -r /proc/uptime ]]; then
+    read -r uptime_seconds _ < /proc/uptime
+    uptime_fraction="${uptime_seconds#*.}000"
+    printf '%s' "$((10#${uptime_seconds%.*} * 1000 + 10#${uptime_fraction:0:3}))"
+  else
+    vw_perf_now_ms
+  fi
+}
+
+vw_deadline_run() {
+  local deadline_ms="$1" limit_s="$2" remaining_ms budget
+  shift 2
+  remaining_ms=$((deadline_ms - $(vw_deadline_now_ms)))
+  (( remaining_ms > 0 )) || return 124
+  (( remaining_ms <= limit_s * 1000 )) || remaining_ms=$((limit_s * 1000))
+  printf -v budget '%d.%03d' "$((remaining_ms / 1000))" "$((remaining_ms % 1000))"
+  vw_timeout "$budget" "$@"
+}
+
 vw_require_secure_config() {
   local file="${1:-${CONFIG_FILE:-}}" owner mode directory directory_owner directory_mode
   [[ -n "$file" && -f "$file" && ! -L "$file" ]] || { vw_error "配置文件不存在或是符号链接：${file:-<empty>}"; return 1; }
@@ -79,7 +151,7 @@ vw_paths_overlap() {
 
 vw_require_single_data_mount() {
   local container="$1" data_dir="$2" mounts_json
-  mounts_json=$(docker inspect -f '{{json .Mounts}}' "$container") || return 1
+  mounts_json=$(vw_docker inspect -f '{{json .Mounts}}' "$container") || return 1
   python3 - "$data_dir" "$mounts_json" <<'PY'
 import json
 import os
@@ -110,12 +182,12 @@ vw_find_target() {
   local id name image status source canonical lower health
   local -a names=() images=() statuses=() sources=() healths=() path_matches=()
   command -v docker >/dev/null 2>&1 || { vw_error '找不到 docker 命令。'; return 1; }
-  mapfile -t ids < <(docker ps -aq)
+  mapfile -t ids < <(vw_docker ps -aq)
   ((${#ids[@]} > 0)) || { vw_error 'Docker 中没有任何容器。'; return 1; }
   for id in "${ids[@]}"; do
-    name=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##') || continue
-    image=$(docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null) || continue
-    status=$(docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null) || continue
+    name=$(vw_docker inspect -f '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##') || continue
+    image=$(vw_docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null) || continue
+    status=$(vw_docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null) || continue
     lower="${name,,} ${image,,}"
     if [[ -n "${CONTAINER_MATCH:-}" ]]; then
       [[ "$lower" == *"${CONTAINER_MATCH,,}"* ]] || continue
@@ -123,12 +195,12 @@ vw_find_target() {
       [[ "$lower" == *vaultwarden* || "$lower" == *bitwarden* ]] || continue
     fi
     [[ "$require_running" != true || "$status" == running ]] || continue
-    source=$(docker inspect "$id" --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{"\n"}}{{end}}{{end}}' 2>/dev/null | sed '/^[[:space:]]*$/d')
+    source=$(vw_docker inspect "$id" --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{"\n"}}{{end}}{{end}}' 2>/dev/null | sed '/^[[:space:]]*$/d')
     [[ -n "$source" && "$source" != *$'\n'* ]] || continue
     [[ -d "$source" && -s "$source/db.sqlite3" ]] || continue
     canonical=$(readlink -f -- "$source" 2>/dev/null) || continue
     case "$canonical" in /|/var|/var/lib|/var/lib/docker|/opt|/root|/home|/etc|/usr) continue ;; esac
-    health=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$id" 2>/dev/null || echo unknown)
+    health=$(vw_docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$id" 2>/dev/null || echo unknown)
     names+=("$name"); images+=("$image"); statuses+=("$status"); sources+=("$canonical"); healths+=("$health")
   done
   ((${#names[@]} > 0)) || { vw_error '未发现正在运行且挂载 /data、包含非空 db.sqlite3 的 Vaultwarden 容器。'; return 1; }
@@ -162,7 +234,7 @@ vw_find_target() {
   export VW_DETECTED_CONTAINER VW_DETECTED_IMAGE VW_DETECTED_STATUS VW_DETECTED_DATA_DIR VW_DETECTED_HEALTH
 }
 
-VW_CONFIG_KEYS=(CONTAINER DATA_DIR AGE_RECIPIENT GITHUB_REPO GITHUB_BRANCH GITHUB_SSH_KEY BACKUP_DIR REPO_DIR RETENTION_DAYS MAX_FILE_MIB AGE_IDENTITY_DEFAULT SYSTEMD_TIME BACKUP_FREQUENCY MIN_FREE_MB GIT_PUSH_RETRIES GIT_RETRY_DELAY NOTIFY_METHOD TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID NTFY_URL NTFY_TOKEN WEBHOOK_URL NOTIFY_ON_SUCCESS NOTIFY_ON_FAILURE NOTIFY_RESTORE_ON_SUCCESS NOTIFY_RESTORE_ON_FAILURE BACKUP_TARGET PRIMARY_TARGET SECONDARY_TARGET SNAPSHOT_MODE WEBDAV_RETENTION_DAYS WEBDAV_MIN_KEEP ALERT_MAX_BACKUP_AGE_HOURS ALERT_MAX_DRILL_AGE_DAYS CONTAINER_MATCH)
+VW_CONFIG_KEYS=(CONTAINER DATA_DIR AGE_RECIPIENT GITHUB_REPO GITHUB_BRANCH GITHUB_SSH_KEY BACKUP_DIR REPO_DIR RETENTION_DAYS MAX_FILE_MIB AGE_IDENTITY_DEFAULT SYSTEMD_TIME BACKUP_FREQUENCY MIN_FREE_MB GIT_PUSH_RETRIES GIT_RETRY_DELAY NOTIFY_METHOD TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID NTFY_URL NTFY_TOKEN WEBHOOK_URL NOTIFY_ON_SUCCESS NOTIFY_ON_FAILURE NOTIFY_RESTORE_ON_SUCCESS NOTIFY_RESTORE_ON_FAILURE BACKUP_TARGET PRIMARY_TARGET SECONDARY_TARGET SNAPSHOT_MODE WEBDAV_RETENTION_DAYS WEBDAV_MIN_KEEP ALERT_MAX_BACKUP_AGE_HOURS ALERT_MAX_DRILL_AGE_DAYS CONTAINER_MATCH DOCKER_TIMEOUT_SECONDS SQLITE_TIMEOUT_SECONDS SNAPSHOT_TIMEOUT_SECONDS HEALTH_TIMEOUT_SECONDS)
 
 # Write every known setting from the current shell variables. Callers must
 # hold the config lock; use vw_save_config or vw_update_config_values.
@@ -252,16 +324,16 @@ vw_find_container_by_data_dir() {
   local -a ids=() matched_names=() matched_images=() matched_statuses=() matched_healths=()
   [[ -d "$expected_data_dir" ]] || { vw_error "Vaultwarden 数据目录不存在：$expected_data_dir"; return 1; }
   expected_canonical=$(readlink -f -- "$expected_data_dir") || return 1
-  mapfile -t ids < <(docker ps -aq)
+  mapfile -t ids < <(vw_docker ps -aq)
   for id in "${ids[@]}"; do
-    name=$(docker inspect -f '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##') || continue
-    source=$(docker inspect "$id" --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{"\n"}}{{end}}{{end}}' 2>/dev/null | sed '/^[[:space:]]*$/d') || continue
+    name=$(vw_docker inspect -f '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##') || continue
+    source=$(vw_docker inspect "$id" --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{"\n"}}{{end}}{{end}}' 2>/dev/null | sed '/^[[:space:]]*$/d') || continue
     [[ -n "$source" && "$source" != *$'\n'* ]] || continue
     canonical=$(readlink -f -- "$source" 2>/dev/null) || continue
     [[ "$canonical" == "$expected_canonical" ]] || continue
-    image=$(docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null) || continue
-    status=$(docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null) || continue
-    health=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$id" 2>/dev/null || echo unknown)
+    image=$(vw_docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null) || continue
+    status=$(vw_docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null) || continue
+    health=$(vw_docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$id" 2>/dev/null || echo unknown)
     matched_names+=("$name"); matched_images+=("$image"); matched_statuses+=("$status"); matched_healths+=("$health")
   done
   if ((${#matched_names[@]} != 1)); then
@@ -289,18 +361,18 @@ vw_ensure_target_stopped() {
   fi
   preferred_container="$VW_DETECTED_CONTAINER"
   vw_require_single_data_mount "$preferred_container" "$expected_data_dir" || return 1
-  status=$(docker inspect -f '{{.State.Status}}' "$preferred_container" 2>/dev/null) || {
+  status=$(vw_docker inspect -f '{{.State.Status}}' "$preferred_container" 2>/dev/null) || {
     vw_error "无法确认容器状态：$preferred_container"
     return 1
   }
   case "$status" in
     running|restarting|paused)
-      if [[ "$status" == paused ]] && ! docker unpause "$preferred_container" >/dev/null; then
+      if [[ "$status" == paused ]] && ! vw_docker unpause "$preferred_container" >/dev/null; then
         vw_error "无法解除容器暂停状态：$preferred_container"
         return 1
       fi
       VW_CONTAINER_STOPPED_BY_HELPER=1
-      if ! docker stop --time "$timeout_s" "$preferred_container" >/dev/null; then
+      if ! vw_docker stop --time "$timeout_s" "$preferred_container" >/dev/null; then
         vw_error "无法停止容器：$preferred_container"
         return 1
       fi
@@ -311,7 +383,7 @@ vw_ensure_target_stopped() {
       return 1
       ;;
   esac
-  status=$(docker inspect -f '{{.State.Status}}' "$preferred_container" 2>/dev/null) || {
+  status=$(vw_docker inspect -f '{{.State.Status}}' "$preferred_container" 2>/dev/null) || {
     vw_error "停止后无法重新确认容器状态：$preferred_container"
     return 1
   }
@@ -369,21 +441,23 @@ vw_wait_healthy() {
   local container="$1" timeout_s="${2:-120}" delay_s="${3:-2}" required="${4:-2}"
   local health_test state health start_ms now_ms probe_end
   local successes=0 previous_success_ms=0 last_probe_rc=1
-  local native_start native_end native_elapsed
+  local native_start native_end native_elapsed deadline_ms
   [[ "$timeout_s" =~ ^[0-9]+$ ]] && (( timeout_s >= 1 )) || timeout_s=120
   [[ "$delay_s" =~ ^[0-9]+$ ]] || delay_s=2
   [[ "$required" =~ ^[0-9]+$ ]] && (( required >= 1 && required <= 5 )) || required=2
 
-  start_ms=$(vw_perf_now_ms)
-  health_test=$(docker inspect -f '{{json .Config.Healthcheck.Test}}' "$container" 2>/dev/null || echo '[]')
+  start_ms=$(vw_deadline_now_ms)
+  deadline_ms=$((start_ms + timeout_s * 1000))
+  health_test=$(vw_deadline_run "$deadline_ms" 12 docker inspect -f '{{json .Config.Healthcheck.Test}}' "$container" 2>/dev/null) || { vw_error "读取健康检查配置失败或超时：$container"; return 1; }
 
   if [[ "$health_test" == '["CMD","/healthcheck.sh"]' ]]; then
     echo "[健康检查] 使用 Vaultwarden 原生 /healthcheck.sh 主动探测；间隔 ${delay_s}s，连续成功 ${required} 次，超时 ${timeout_s}s。"
     while :; do
-      state=$(docker inspect -f '{{.State.Status}}' "$container" 2>/dev/null || echo missing)
+      state=$(vw_deadline_run "$deadline_ms" 12 docker inspect -f '{{.State.Status}}' "$container" 2>/dev/null || echo missing)
       if [[ "$state" == running ]]; then
-        if timeout --signal=TERM --kill-after=2s 12s docker exec "$container" /healthcheck.sh >/dev/null 2>&1; then
-          probe_end=$(vw_perf_now_ms)
+        if vw_deadline_run "$deadline_ms" 12 docker exec "$container" /healthcheck.sh >/dev/null 2>&1; then
+          probe_end=$(vw_deadline_now_ms)
+          (( probe_end < deadline_ms )) || { vw_error "健康探测超过总等待预算：$container"; return 1; }
           last_probe_rc=0
           if (( successes == 0 )); then
             vw_perf_record_event readiness_probe_first_success "$((probe_end - start_ms))" success 0
@@ -395,9 +469,10 @@ vw_wait_healthy() {
           successes=$((successes + 1))
           previous_success_ms=$probe_end
           if (( successes >= required )); then
-            native_start=$(vw_perf_now_ms)
-            health=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$container" 2>/dev/null || echo unknown)
-            native_end=$(vw_perf_now_ms)
+            native_start=$(vw_deadline_now_ms)
+            health=$(vw_deadline_run "$deadline_ms" 12 docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$container" 2>/dev/null || echo unknown)
+            native_end=$(vw_deadline_now_ms)
+            (( native_end < deadline_ms )) || { vw_error "健康检查超过总等待预算：$container"; return 1; }
             native_elapsed=$((native_end - native_start))
             vw_perf_record_event docker_native_health_observation "$native_elapsed" success 0
             if [[ "$health" == healthy ]]; then
@@ -417,18 +492,17 @@ vw_wait_healthy() {
         successes=0
       fi
 
-      now_ms=$(vw_perf_now_ms)
+      now_ms=$(vw_deadline_now_ms)
       if (( now_ms - start_ms >= timeout_s * 1000 )); then
         if (( successes > 0 )); then
           vw_perf_record_event readiness_probe_confirmation "$((now_ms - previous_success_ms))" failed 0
         else
           vw_perf_record_event readiness_probe_first_success "$((now_ms - start_ms))" failed 0
         fi
-        health=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$container" 2>/dev/null || echo unknown)
-        vw_error "主动健康探测超时：container=$container state=$state health=$health last_probe_exit=$last_probe_rc timeout=${timeout_s}s"
+        vw_error "主动健康探测超时：container=$container state=$state last_probe_exit=$last_probe_rc timeout=${timeout_s}s"
         return 1
       fi
-      sleep "$delay_s"
+      vw_deadline_run "$deadline_ms" "$((delay_s + 1))" sleep "$delay_s" || true
     done
   fi
 
@@ -436,10 +510,12 @@ vw_wait_healthy() {
   # native Docker healthcheck semantics for images not using /healthcheck.sh.
   echo "[健康检查] 当前镜像未配置 Vaultwarden /healthcheck.sh 探针，回退为 Docker 原生 Health 状态轮询。"
   while :; do
-    state=$(docker inspect -f '{{.State.Status}}' "$container" 2>/dev/null || echo missing)
-    health=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$container" 2>/dev/null || echo unknown)
+    state=$(vw_deadline_run "$deadline_ms" 12 docker inspect -f '{{.State.Status}}' "$container" 2>/dev/null || echo missing)
+    health=$(vw_deadline_run "$deadline_ms" 12 docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$container" 2>/dev/null || echo unknown)
+    now_ms=$(vw_deadline_now_ms)
+    (( now_ms < deadline_ms )) || { vw_error "原生健康检查超时：$container"; return 1; }
     if [[ "$state" == running && ( "$health" == healthy || "$health" == no-healthcheck ) ]]; then
-      now_ms=$(vw_perf_now_ms)
+      now_ms=$(vw_deadline_now_ms)
       vw_perf_record_event docker_native_health_poll_wait "$((now_ms - start_ms))" success 0
       if [[ "$health" == no-healthcheck ]]; then
         echo "[警告] 容器没有配置 Docker Healthcheck；本次只能确认容器处于 running，不能证明应用 HTTP 接口可用。"
@@ -448,13 +524,13 @@ vw_wait_healthy() {
       fi
       return 0
     fi
-    now_ms=$(vw_perf_now_ms)
+    now_ms=$(vw_deadline_now_ms)
     if (( now_ms - start_ms >= timeout_s * 1000 )); then
       vw_perf_record_event docker_native_health_poll_wait "$((now_ms - start_ms))" failed 0
       vw_error "容器未能在 ${timeout_s}s 内达到 running/healthy：$container（state=$state health=$health）"
       return 1
     fi
-    sleep "$delay_s"
+    vw_deadline_run "$deadline_ms" "$((delay_s + 1))" sleep "$delay_s" || true
   done
 }
 

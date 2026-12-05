@@ -5,7 +5,7 @@ set -Eeuo pipefail
 umask 077
 unset VW_CONFIG_FILE VW_LOG_FILE VW_LOCK_FILE VW_STATE_DIR VW_COMMON_LIB VW_MANIFEST_TOOL VW_ARCHIVE_CHECK_TOOL VW_MIN_FREE_MB VW_PERF_FILE VW_PERF_LOCK_FILE VW_DIAG_REPORT_DIR
 
-VERSION="1.6.7"
+VERSION="1.7.0"
 CONFIG_FILE="/etc/vaultwarden-backup.conf"
 BACKUP_SCRIPT="/usr/local/sbin/vw-backup.sh"
 RESTORE_SCRIPT="/usr/local/sbin/vw-restore-prepare.sh"
@@ -68,7 +68,7 @@ import sys
 import unicodedata
 
 version, target, result_path, timer_status, schedule = sys.argv[1:]
-targets = {"github": "GitHub", "webdav": "WebDAV"}
+targets = {"github": "GitHub", "webdav": "WebDAV", "both": "GitHub + WebDAV"}
 result = {}
 try:
     with Path(result_path).open(encoding="utf-8", errors="replace") as handle:
@@ -144,7 +144,7 @@ sep()
 sections = [
     ("01 · 快速操作", [
         "[01] 首次配置 / 重新检测容器与数据目录",
-        "[02] 立即执行备份（GitHub / WebDAV）",
+        "[02] 立即执行备份（GitHub / WebDAV / 双目标）",
         "[03] 检查当前环境与备份状态"]),
     ("02 · 备份与验证", [
         "[04] 查看备份日志",
@@ -160,7 +160,7 @@ sections = [
         "[12] 配置 WebDAV 连接（WebDAV）",
         "[13] 上传 / 补传 WebDAV 备份（WebDAV）"]),
     ("05 · 自动化与安全", [
-        "[14] 安装 / 修改自动备份（GitHub / WebDAV）",
+        "[14] 安装 / 修改自动备份（GitHub / WebDAV / 双目标）",
         "[15] 查看定时任务状态",
         "[16] 暂停自动备份",
         "[17] 恢复自动备份",

@@ -8,6 +8,7 @@ export VW_PERF_LOCK_FILE="$TMP/performance.lock"
 export PYTHONUTF8=1
 export VW_TEST_MODE_FILE="$TMP/mode"
 export VW_TEST_PROBE_COUNT="$TMP/probes"
+export VW_TEST_SLEEP_LOG="$TMP/sleeps"
 mkdir -p "$TMP/bin"
 printf 'active\n' > "$VW_TEST_MODE_FILE"
 printf '0\n' > "$VW_TEST_PROBE_COUNT"
@@ -17,6 +18,11 @@ cat > "$TMP/bin/docker" <<'FAKEDOCKER'
 #!/usr/bin/env bash
 set -Eeuo pipefail
 mode=$(cat "$VW_TEST_MODE_FILE")
+if [[ "$mode" == blocked || "$mode" == stubborn ]]; then
+  [[ "$mode" != stubborn ]] || trap '' TERM
+  sleep 10
+fi
+[[ "$mode" != slow ]] || sleep 0.6
 case "${1:-}" in
   inspect)
     template="${3:-}"
@@ -44,6 +50,13 @@ cat > "$TMP/bin/flock" <<'FAKEFLOCK'
 #!/usr/bin/env bash
 exit 0
 FAKEFLOCK
+VW_TEST_REAL_SLEEP="$(command -v sleep)"
+export VW_TEST_REAL_SLEEP
+cat > "$TMP/bin/sleep" <<'FAKESLEEP'
+#!/usr/bin/env bash
+printf '%s\n' "$1" >> "$VW_TEST_SLEEP_LOG"
+exec "$VW_TEST_REAL_SLEEP" "$@"
+FAKESLEEP
 VW_TEST_REAL_PYTHON="$(command -v python || command -v python3)"
 export VW_TEST_REAL_PYTHON
 cat > "$TMP/bin/python3" <<'FAKEPYTHON'
@@ -53,11 +66,10 @@ FAKEPYTHON
 chmod +x "$TMP/bin/docker"
 chmod +x "$TMP/bin/flock"
 chmod +x "$TMP/bin/python3"
+chmod +x "$TMP/bin/sleep"
 PATH="$TMP/bin:$PATH"
 export PATH
 
-SLEEPS=0
-sleep() { SLEEPS=$((SLEEPS + 1)); :; }
 # shellcheck disable=SC1091
 source "$ROOT/scripts/vw-common.sh"
 
@@ -74,7 +86,7 @@ vw_perf_finish success
 
 PROBES=$(cat "$VW_TEST_PROBE_COUNT")
 [[ "$PROBES" -eq 2 ]] || { echo "FAIL: expected exactly two active probes, got $PROBES" >&2; exit 1; }
-[[ "$SLEEPS" -eq 1 ]] || { echo "FAIL: expected one 2-second interval between probes, got $SLEEPS" >&2; exit 1; }
+[[ "$(cat "$VW_TEST_SLEEP_LOG")" == 2 ]] || { echo 'FAIL: expected one real 2-second interval between probes' >&2; exit 1; }
 
 # Non-standard Docker healthchecks keep the native polling compatibility path.
 printf 'fallback\n' > "$VW_TEST_MODE_FILE"
@@ -83,6 +95,17 @@ if ! vw_wait_healthy test-vaultwarden 10 2 2; then
   echo "FAIL: native healthcheck fallback did not accept healthy state" >&2
   exit 1
 fi
+
+for mode in blocked stubborn slow; do
+  printf '%s\n' "$mode" > "$VW_TEST_MODE_FILE"
+  started=$(vw_perf_now_ms)
+  if vw_wait_healthy test-vaultwarden 1 0 1; then
+    echo "FAIL: $mode inspect exceeded the deadline but succeeded" >&2
+    exit 1
+  fi
+  elapsed=$(( $(vw_perf_now_ms) - started ))
+  (( elapsed < 2500 )) || { echo "FAIL: deadline did not bound $mode inspect ($elapsed ms)" >&2; exit 1; }
+done
 
 python3 - "$VW_PERF_FILE" "$ROOT/scripts/vw-performance.py" <<'PY'
 import csv
