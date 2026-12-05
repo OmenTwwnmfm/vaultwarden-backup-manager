@@ -32,9 +32,11 @@
 
 ## 主菜单预览
 
-![Vaultwarden Backup Manager v1.6.6 主菜单截图](docs/images/vbm-main-menu.png)
+![Vaultwarden Backup Manager v1.7.0 主菜单截图，支持手动和定时双目标备份](docs/images/vbm-main-menu.png)
 
-上图为 v1.6.6 的菜单布局参考。
+上图为 v1.7.0 主菜单。`[02]` 立即备份和 `[14]` 自动备份均支持 GitHub、WebDAV 或双目标；选择 `both` 后共用一次快照，依次上传并核验两端，两端均成功才报告整体成功。
+
+截图中的定时目标、运行状态、最近备份时间和核验结果仅为示例，实际以本机配置与运行结果为准。临时执行一次双目标备份不会自动修改原有定时目标。
 
 ## 先跑起来（3 分钟）
 
