@@ -185,8 +185,9 @@ echo "Performance records: ${VW_PERF_FILE}"
 vw_perf_stage_begin "container_discovery_preflight"
 FILENAME="vw-${TIMESTAMP}.tar.gz.age"
 MANIFEST_FILENAME="vw-${TIMESTAMP}.manifest.json.age"
-OUTPUT="$BACKUP_DIR/$FILENAME"
-MANIFEST_OUTPUT="$BACKUP_DIR/$MANIFEST_FILENAME"
+BACKUP_GROUP_DIR="$BACKUP_DIR/${FILENAME%.tar.gz.age}"
+OUTPUT="$BACKUP_GROUP_DIR/$FILENAME"
+MANIFEST_OUTPUT="$BACKUP_GROUP_DIR/$MANIFEST_FILENAME"
 TMP_ROOT="$(mktemp -d /var/tmp/vw-backup.XXXXXX)"
 STOPPED=0
 VW_CONTAINER_STOPPED_BY_HELPER=0
@@ -400,7 +401,10 @@ DB_BYTES=$(stat -c '%s' "$DATA_DIR/db.sqlite3")
 echo "Source /data size: $(vw_format_bytes "$SOURCE_BYTES")"
 echo "SQLite db.sqlite3: $(vw_format_bytes "$DB_BYTES")"
 
+[[ ! -L "$BACKUP_DIR" ]] || { FAILURE_REASON="backup directory must not be a symlink"; exit 1; }
 mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
+mkdir -- "$BACKUP_GROUP_DIR" || { FAILURE_REASON="backup group directory already exists or cannot be created"; exit 1; }
+chmod 700 "$BACKUP_GROUP_DIR"
 vw_require_free_space "$DATA_DIR" "$MIN_FREE_BYTES" "数据盘" || { FAILURE_REASON="insufficient free space on DATA_DIR filesystem"; exit 1; }
 BACKUP_REQUIRED_BYTES=$(( SOURCE_BYTES + SOURCE_BYTES / 5 ))
 if (( BACKUP_REQUIRED_BYTES < MIN_FREE_BYTES )); then BACKUP_REQUIRED_BYTES="$MIN_FREE_BYTES"; fi
@@ -450,15 +454,29 @@ upload_snapshot() (
   if [[ -n "$remote_head" ]]; then sync_branch || return 1; fi
   git -C "$REPO_DIR" diff --cached --quiet || return 1
   local -a members=()
+  local group_dir="$REPO_DIR/${name%.tar.gz.age}"
+  local destination_dir="$group_dir" destination_prefix="${name%.tar.gz.age}/" legacy_exists=false grouped_exists=false
+  [[ ! -L "$group_dir" && ( ! -e "$group_dir" || -d "$group_dir" ) ]] || return 1
+  for member in "$archive" "$archive.sha256" "$archive.sha256.sig" "$manifest" "$manifest.sha256" "$manifest.sha256.sig"; do
+    [[ ! -e "$REPO_DIR/${member##*/}" && ! -L "$REPO_DIR/${member##*/}" ]] || legacy_exists=true
+    [[ ! -e "$group_dir/${member##*/}" && ! -L "$group_dir/${member##*/}" ]] || grouped_exists=true
+  done
+  if [[ "$legacy_exists" == true ]]; then
+    [[ "$grouped_exists" == false ]] || { echo "Both backup layouts exist for the same ID; refusing ambiguous upload." >&2; return 1; }
+    destination_dir="$REPO_DIR"
+    destination_prefix=""
+  else
+    mkdir -p -- "$group_dir" || return 1
+  fi
   for member in "$archive" "$archive.sha256" "$archive.sha256.sig" "$manifest" "$manifest.sha256" "$manifest.sha256.sig"; do
     local destination
-    destination="$REPO_DIR/$(basename -- "$member")"
+    destination="$destination_dir/$(basename -- "$member")"
     if [[ -e "$destination" || -L "$destination" ]]; then
       [[ -f "$destination" && ! -L "$destination" ]] && cmp -s -- "$member" "$destination" || return 1
     else
       cp -p -- "$member" "$destination" || return 1
     fi
-    members+=("$(basename -- "$member")")
+    members+=("$destination_prefix$(basename -- "$member")")
   done
   if git -C "$REPO_DIR" add -- "${members[@]}"; then
     git -C "$REPO_DIR" diff --cached --quiet || index_rc=$?
@@ -479,7 +497,7 @@ upload_snapshot() (
       remote_head=$(git -C "$REPO_DIR" ls-remote --heads origin "refs/heads/$GITHUB_BRANCH") || return 1
       [[ "${remote_head%%$'\t'*}" == "$local_head" ]] || return 1
       for member in "${members[@]}"; do
-        git -C "$REPO_DIR" show "$local_head:$member" | cmp -s -- "$BACKUP_DIR/$member" - || return 1
+        git -C "$REPO_DIR" show "$local_head:$member" | cmp -s -- "$(dirname -- "$archive")/${member##*/}" - || return 1
       done
       printf '%s\n' "$local_head" > "$TMP_ROOT/github-verified-commit"
       return $?
@@ -496,7 +514,10 @@ upload_snapshot() (
 
 try_pending_upload() {
   local target="$1" marker="$2" rc=0
-  upload_snapshot "$target" "$BACKUP_DIR/${marker##*/}" || rc=$?
+  local pending_name="${marker##*/}" pending_archive
+  pending_archive="$BACKUP_DIR/${pending_name%.tar.gz.age}/$pending_name"
+  [[ -f "$pending_archive" ]] || pending_archive="$BACKUP_DIR/$pending_name"
+  upload_snapshot "$target" "$pending_archive" || rc=$?
   if (( rc == 0 )); then
     touch "$STATE_DIR/verified-$target" && rm -- "$marker"
     return
@@ -512,6 +533,18 @@ try_pending_upload() {
   echo "Upload to $target failed, pending: ${marker##*/}"
   return 1
 }
+
+prune_github_retention() (
+  local retention_repo="$TMP_ROOT/retention-repo"
+  local -a deleted=()
+  git clone --quiet --depth 1 --single-branch --branch "$GITHUB_BRANCH" "$GITHUB_REPO" "$retention_repo" || return 1
+  python3 "$STORAGE_TOOL" prune-github "$retention_repo" "$RETENTION_DAYS" "$BACKUP_DIR" --pending "$STATE_DIR/pending" > "$TMP_ROOT/retention-paths" || return 1
+  mapfile -d '' -t deleted < "$TMP_ROOT/retention-paths"
+  ((${#deleted[@]})) || return 0
+  git -C "$retention_repo" add -u -- "${deleted[@]}" || return 1
+  git -C "$retention_repo" -c user.name='Vaultwarden Backup' -c user.email='vaultwarden-backup@localhost' commit -qm 'Expire verified backup groups' || return 1
+  git -C "$retention_repo" push origin "$GITHUB_BRANCH"
+)
 
 mkdir -p "$STATE_DIR/pending/github" "$STATE_DIR/pending/webdav"
 
@@ -613,7 +646,7 @@ SNAPSHOT_CREATED=true
 SIZE_BYTES=$(stat -c '%s' "$OUTPUT")
 HEADER=$(head -n 1 "$OUTPUT" 2>/dev/null || true)
 [[ "$HEADER" == "age-encryption.org/v1" ]] || { FAILURE_REASON="output is not a valid age file header"; exit 1; }
-(cd "$BACKUP_DIR" && vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" sha256sum "$FILENAME" > "$FILENAME.sha256" && vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" sha256sum -c "$FILENAME.sha256") || { FAILURE_REASON="snapshot SHA256 validation failed or timed out"; exit 1; }
+(cd "$BACKUP_GROUP_DIR" && vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" sha256sum "$FILENAME" > "$FILENAME.sha256" && vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" sha256sum -c "$FILENAME.sha256") || { FAILURE_REASON="snapshot SHA256 validation failed or timed out"; exit 1; }
 LOCAL_VERIFIED=true
 touch "$STATE_DIR/local-snapshot"
 write_result running "encrypted snapshot created and SHA256 verified" || { FAILURE_REASON="could not persist snapshot result state"; exit 1; }
@@ -681,8 +714,8 @@ if ! age -r "$AGE_RECIPIENT" -o "$MANIFEST_OUTPUT" "$MANIFEST_PLAIN"; then FAILU
 [[ -s "$MANIFEST_OUTPUT" ]] || { FAILURE_REASON="encrypted deployment manifest is empty"; exit 1; }
 MANIFEST_COMPLETE=true
 
-(cd "$BACKUP_DIR" && sha256sum "$FILENAME" > "$FILENAME.sha256" && sha256sum "$MANIFEST_FILENAME" > "$MANIFEST_FILENAME.sha256")
-(cd "$BACKUP_DIR" && sha256sum -c "$FILENAME.sha256" && sha256sum -c "$MANIFEST_FILENAME.sha256")
+(cd "$BACKUP_GROUP_DIR" && sha256sum "$FILENAME" > "$FILENAME.sha256" && sha256sum "$MANIFEST_FILENAME" > "$MANIFEST_FILENAME.sha256")
+(cd "$BACKUP_GROUP_DIR" && sha256sum -c "$FILENAME.sha256" && sha256sum -c "$MANIFEST_FILENAME.sha256")
 LOCAL_VERIFIED=true
 MANIFEST_VERIFIED=true
 python3 "$STORAGE_TOOL" sign "$OUTPUT" && python3 "$STORAGE_TOOL" sign "$MANIFEST_OUTPUT" || { FAILURE_REASON="backup signing failed; local ciphertext retained"; exit 1; }
@@ -756,6 +789,11 @@ if [[ "$UPLOAD_TARGET" == webdav ]]; then
   python3 "$STORAGE_TOOL" prune-webdav "$BACKUP_DIR" "${WEBDAV_RETENTION_DAYS:-0}" "${WEBDAV_MIN_KEEP:-7}" --local-days "$RETENTION_DAYS" --pending "$STATE_DIR/pending" || echo "WARNING: WebDAV coordinated retention cleanup did not complete."
 else
   python3 "$STORAGE_TOOL" prune-local "$BACKUP_DIR" "$RETENTION_DAYS" --replica-git "$REPO_DIR" "$current_git_commit" --pending "$STATE_DIR/pending" || echo "WARNING: GitHub local retention cleanup did not complete."
+fi
+if [[ "$REMOTE_VERIFIED_GITHUB" == true ]]; then
+  printf -v GIT_SSH_COMMAND 'ssh -i %q -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts' "$GITHUB_SSH_KEY"
+  export GIT_SSH_COMMAND GIT_TERMINAL_PROMPT=0
+  prune_github_retention || echo "WARNING: GitHub expiration cleanup skipped or push conflicted; no forced update was attempted."
 fi
 if [[ "$UPLOAD_TARGET" != webdav && "$REMOTE_VERIFIED_WEBDAV" == true && "${WEBDAV_RETENTION_DAYS:-0}" != 0 ]]; then
   python3 "$STORAGE_TOOL" prune-webdav "$BACKUP_DIR" "$WEBDAV_RETENTION_DAYS" "${WEBDAV_MIN_KEEP:-7}" --pending "$STATE_DIR/pending" || echo "WARNING: WebDAV remote retention cleanup did not complete."

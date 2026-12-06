@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import argparse
 import base64
+from contextlib import contextmanager
 import hashlib
 import http.client
 from datetime import datetime, timezone
@@ -65,26 +66,199 @@ def members_for(name):
     return [name, name + ".sha256", manifest, manifest + ".sha256", name + ".sha256.sig", manifest + ".sha256.sig"]
 
 
+def group_name(name):
+    require_archive(name)
+    return name.removesuffix(".tar.gz.age")
+
+
+def local_member_path(directory, name, member):
+    directory = Path(directory)
+    grouped_dir = directory / group_name(name)
+    grouped = grouped_dir / member
+    flat = directory / member
+    if os.path.lexists(grouped_dir) and (grouped_dir.is_symlink() or not grouped_dir.is_dir()):
+        raise ValueError("备份组目录不能是链接或非目录文件")
+    if grouped_dir.is_dir() and not grouped_dir.is_symlink():
+        if any(os.path.lexists(grouped_dir / candidate) for candidate in members_for(name)) or os.path.lexists(grouped_dir / ".keep"):
+            return grouped
+    return flat
+
+
+def archive_leaf(name):
+    leaf = str(name).rstrip("/").rsplit("/", 1)[-1]
+    return require_archive(leaf)
+
+
+def member_leaf(name):
+    leaf = str(name).rstrip("/").rsplit("/", 1)[-1]
+    for suffix in (".sha256.sig", ".sha256", ".keep"):
+        if leaf.endswith(suffix):
+            leaf = leaf[:-len(suffix)]
+    return leaf
+
+
+def remote_members_for(name):
+    leaf = archive_leaf(name)
+    prefix = ""
+    text = str(name).rstrip("/")
+    if "/" in text:
+        group = text.rsplit("/", 1)[0]
+        if group != group_name(leaf):
+            raise ValueError("远端备份目录名无效")
+        prefix = group + "/"
+    return [prefix + member for member in members_for(leaf)]
+
+
+def remote_group_path(name):
+    """Return the remote directory path for a grouped archive, or empty for flat."""
+    text = str(name).rstrip("/")
+    leaf = archive_leaf(text)
+    if "/" not in text:
+        return ""
+    group = text.rsplit("/", 1)[0]
+    if group != group_name(leaf):
+        raise ValueError("远端备份目录名无效")
+    return group
+
+
+def remote_keep_names(name):
+    members = remote_members_for(name)
+    group = remote_group_path(name)
+    if group:
+        return ([group + "/.keep"] + [member + ".keep" for member in members]
+                + [archive_leaf(name) + ".keep"]
+                + [member.rsplit("/", 1)[-1] + ".keep" for member in members])
+    return [archive_leaf(name) + ".keep"] + [member + ".keep" for member in members]
+
+
+def find_remote_archive(names, archive):
+    archive = archive_leaf(archive)
+    grouped = group_name(archive) + "/" + archive
+    return grouped if grouped in names else archive if archive in names else None
+
+
+def resolve_remote_archive(names, archive):
+    """Resolve a canonical archive name to its grouped or legacy remote path."""
+    archive = archive_leaf(archive)
+    grouped = group_name(archive) + "/" + archive
+    if grouped in names:
+        return grouped
+    if archive in names:
+        return archive
+    raise ValueError("远端备份组不存在")
+
+
+def resolve_remote_group(names, archive):
+    """Resolve a group when only its manifest sidecar is present remotely."""
+    archive = archive_leaf(archive)
+    manifest = members_for(archive)[2]
+    grouped = group_name(archive) + "/" + manifest
+    if grouped in names:
+        return group_name(archive) + "/"
+    if manifest in names:
+        return ""
+    raise ValueError("远端部署清单不存在")
+
+
+def remote_archive_for_local(path):
+    path = Path(path)
+    name = require_archive(path.name)
+    if path.parent.name == group_name(name):
+        return path.parent.name + "/" + name
+    return name
+
+
+def archive_name_for_local_path(path):
+    """Return the canonical archive name owning a local group member."""
+    path = Path(path)
+    if re.fullmatch(r"(?:vw|pre-restore)-\d{8}-\d{6}(?:-\d+)?", path.parent.name):
+        return path.parent.name + ".tar.gz.age"
+    leaf = path.name
+    for suffix in (".sha256.sig", ".sha256"):
+        if leaf.endswith(suffix):
+            leaf = leaf[:-len(suffix)]
+    if leaf.endswith(".manifest.json.age"):
+        leaf = leaf.removesuffix(".manifest.json.age") + ".tar.gz.age"
+    return require_archive(leaf)
+
+
+def remote_name_valid(name, *, temporary=False):
+    text = str(name).rstrip("/")
+    if not text or text.startswith("/") or "//" in text:
+        return False
+    upload_suffix = ""
+    if ".upload-" in text:
+        base, upload_suffix = text.rsplit(".upload-", 1)
+        if not re.fullmatch(r"[a-f0-9]{32}", upload_suffix):
+            return False
+        if not temporary:
+            return False
+        text = base
+    parts = text.split("/")
+    if len(parts) == 1:
+        return bool(
+            MEMBER_PATTERN.fullmatch(parts[0])
+            or parts[0].endswith(".keep") and MEMBER_PATTERN.fullmatch(parts[0][:-5])
+            or re.fullmatch(r"(?:vw|pre-restore)-\d{8}-\d{6}(?:-\d+)?", parts[0])
+            or parts[0].endswith(".keep") and re.fullmatch(r"(?:vw|pre-restore)-\d{8}-\d{6}(?:-\d+)?", parts[0][:-5])
+        )
+    if len(parts) != 2 or not re.fullmatch(r"(?:vw|pre-restore)-\d{8}-\d{6}(?:-\d+)?", parts[0]):
+        return False
+    member = parts[1]
+    if member == ".keep":
+        return True
+    match = MEMBER_PATTERN.fullmatch(member)
+    if match is None and member.endswith(".keep"):
+        match = MEMBER_PATTERN.fullmatch(member[:-5])
+    return match is not None and match[1] == parts[0]
+
+
+def local_group_paths(directory, name):
+    return [local_member_path(directory, name, member) for member in members_for(name)
+            if os.path.lexists(local_member_path(directory, name, member))]
+
+
+def local_is_grouped(directory, name):
+    archive = local_member_path(directory, name, name)
+    return archive.parent != Path(directory)
+
+
+def local_keep_paths(directory, name):
+    directory = Path(directory)
+    group = directory / group_name(name)
+    markers = [directory / (member + ".keep") for member in members_for(name)]
+    if group.is_dir() and not group.is_symlink():
+        markers.append(group / ".keep")
+    markers.extend(local_member_path(directory, name, member + ".keep") for member in members_for(name))
+    return markers
+
+
 def local_sets(directory):
     directory = Path(directory)
-    grouped = {}
-    for path in directory.iterdir():
+    names = set()
+    candidates = list(directory.iterdir())
+    for child in tuple(candidates):
+        if re.fullmatch(r"(?:vw|pre-restore)-\d{8}-\d{6}(?:-\d+)?", child.name) and child.is_dir() and not child.is_symlink():
+            candidates.extend(child.iterdir())
+    for path in candidates:
         match = MEMBER_PATTERN.fullmatch(path.name)
-        if match and not match[0].endswith(".keep"):
-            name = match[1] + ".tar.gz.age"
-            grouped.setdefault(name, []).append(path)
+        if match and not match[0].endswith(".keep") and path.parent in (directory, directory / match[1]):
+            names.add(match[1] + ".tar.gz.age")
     rows = []
-    for name, paths in sorted(grouped.items(), key=lambda item: re.search(r"\d{8}-\d{6}", item[0])[0], reverse=True):
+    for name in sorted(names, key=lambda value: re.search(r"\d{8}-\d{6}", value)[0], reverse=True):
         members = members_for(name)
-        protected = any(os.path.lexists(directory / (member + ".keep")) for member in members)
+        paths = local_group_paths(directory, name)
+        protected = any(os.path.lexists(path) for path in local_keep_paths(directory, name))
         safe_files = all(regular_file(path) for path in paths)
+        archive = local_member_path(directory, name, name)
         rows.append({
             "name": name,
             "bytes": sum(path.lstat().st_size for path in paths),
             "files": len(paths),
             "protected": protected,
-            "ready": safe_files and all(regular_file(directory / member) for member in members[:2]),
+            "ready": safe_files and all(regular_file(local_member_path(directory, name, member)) for member in members[:2]),
             "kind": "恢复前快照" if name.startswith("pre-restore-") else "常规备份",
+            "path": str(archive),
         })
     return rows
 
@@ -100,16 +274,43 @@ def delete_local(directory, name, data_dir, repo_dir):
         if directory == other or directory in other.parents or other in directory.parents:
             raise ValueError("备份目录与数据目录或 Git 工作目录重叠")
     members = members_for(name)
-    if any(os.path.lexists(directory / (member + ".keep")) for member in members):
+    if any(os.path.lexists(path) for path in local_keep_paths(directory, name)):
         raise ValueError("该备份有 .keep 保护标记，请先确认并取消保护")
-    paths = [directory / member for member in members if os.path.lexists(directory / member)]
+    paths = local_group_paths(directory, name)
     if not paths:
         raise ValueError("本地备份组不存在")
     if any(not regular_file(path) for path in paths):
         raise ValueError("备份组包含链接或非普通文件，删除已停止")
     for path in paths:
         path.unlink()
+    grouped = directory / group_name(name)
+    if grouped.is_dir() and not any(grouped.iterdir()):
+        grouped.rmdir()
     return len(paths)
+
+
+def set_local_keep(directory, name, protected):
+    directory = Path(directory).resolve(strict=True)
+    members = members_for(name)
+    paths = local_group_paths(directory, name)
+    if not paths:
+        raise ValueError("本地备份组不存在")
+    if any(not regular_file(path) for path in paths):
+        raise ValueError("备份组包含链接或非普通文件")
+    marker_text = f"Protected by Vaultwarden Backup Manager on {datetime.now(timezone.utc).isoformat()}\n"
+    if protected:
+        if local_is_grouped(directory, name):
+            marker = directory / group_name(name) / ".keep"
+        else:
+            marker = directory / (name + ".keep")
+        if not os.path.lexists(marker):
+            with marker.open("x", encoding="ascii") as output:
+                output.write(marker_text)
+        return
+    if any(os.path.lexists(marker) and not regular_file(marker) for marker in local_keep_paths(directory, name)):
+        raise ValueError("保护标记包含链接或非普通文件")
+    for marker in local_keep_paths(directory, name):
+        marker.unlink(missing_ok=True)
 
 
 def prune_local(directory, retention_days, now=None, *, replica=None, pending=None):
@@ -122,19 +323,19 @@ def prune_local(directory, retention_days, now=None, *, replica=None, pending=No
         name = row["name"]
         if name.startswith("pre-restore-") or queued(pending, name):
             continue
-        archive = directory / name
+        archive = local_member_path(directory, name, name)
         if not regular_file(archive) or archive.stat().st_mtime >= cutoff:
             continue
         members = members_for(name)
-        group = [directory / member for member in members if os.path.lexists(directory / member)]
-        if any(os.path.lexists(directory / (member + ".keep")) for member in members):
+        group = local_group_paths(directory, name)
+        if any(os.path.lexists(path) for path in local_keep_paths(directory, name)):
             continue
         if any(not regular_file(path) for path in group):
             continue
         try:
             verify_local(archive)
             if any(path.name.startswith(name.removesuffix(".tar.gz.age") + ".manifest") for path in group):
-                verify_member(directory / members[2])
+                verify_member(local_member_path(directory, name, members[2]))
             if replica is None or not all(replica(path) for path in group):
                 raise ValueError("副本缺失或内容不同")
         except (OSError, ValueError, http.client.HTTPException):
@@ -142,6 +343,9 @@ def prune_local(directory, retention_days, now=None, *, replica=None, pending=No
             continue
         for path in group:
             path.unlink()
+        grouped = directory / group_name(name)
+        if grouped.is_dir() and not any(grouped.iterdir()):
+            grouped.rmdir()
         removed.append(name)
     return removed
 
@@ -150,11 +354,62 @@ def queued(pending, name):
     return pending is not None and any((pending / target / name).exists() for target in ("github", "webdav"))
 
 
+def prune_github(directory, days, local_directory, signing_directory, pending=None, minimum=7):
+    if days < 1 or minimum < 1:
+        raise ValueError("GitHub 保留配置无效")
+    directory = Path(directory)
+    rows = [row for row in local_sets(directory) if row["name"].startswith("vw-")]
+    cutoff = time.time() - (days + 1) * 86400
+    verified = []
+    for row in rows:
+        name = row["name"]
+        try:
+            if len(local_group_paths(directory, name)) != 6:
+                continue
+            for member in (name, members_for(name)[2]):
+                verify_signature(local_member_path(directory, name, member), signing_directory)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        verified.append(name)
+        if len(verified) >= minimum:
+            break
+    if len(verified) < minimum:
+        return []
+    newest = datetime.strptime(re.search(r"\d{8}-\d{6}", verified[0])[0], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp()
+    if newest < cutoff:
+        return []
+    deleted = []
+    for row in rows:
+        name = row["name"]
+        if name >= verified[minimum - 1] or queued(pending, name):
+            continue
+        stamp = datetime.strptime(re.search(r"\d{8}-\d{6}", name)[0], "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp()
+        if stamp >= cutoff or any(os.path.lexists(path) for path in local_keep_paths(directory, name) + local_keep_paths(local_directory, name)):
+            continue
+        try:
+            if len(local_group_paths(directory, name)) != 6:
+                continue
+            for member in (name, members_for(name)[2]):
+                verify_signature(local_member_path(directory, name, member), signing_directory)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            continue
+        paths = local_group_paths(directory, name)
+        delete_local(directory, name, "", "")
+        deleted.extend(str(path.relative_to(directory)) for path in paths)
+    return deleted
+
+
 def git_replica(repo, commit, path):
-    marker = commit + ":" + path.name + ".keep"
-    if subprocess.run(["git", "-C", str(repo), "cat-file", "-e", marker], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+    canonical = archive_name_for_local_path(path)
+    marker_paths = [member + ".keep" for member in members_for(canonical)]
+    prefix = group_name(canonical) + "/"
+    marker_paths.extend(prefix + member + ".keep" for member in members_for(canonical))
+    marker_paths.append(prefix + ".keep")
+    if any(subprocess.run(["git", "-C", str(repo), "cat-file", "-e", commit + ":" + marker], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0 for marker in marker_paths):
         return False
-    with subprocess.Popen(["git", "-C", str(repo), "cat-file", "blob", commit + ":" + path.name], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+    grouped = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", commit + ":" + group_name(canonical)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+    relative = (prefix if grouped else "") + path.name
+    with subprocess.Popen(["git", "-C", str(repo), "cat-file", "blob", commit + ":" + relative], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
         digest = hashlib.sha256()
         while chunk := process.stdout.read(CHUNK_SIZE):
             digest.update(chunk)
@@ -350,6 +605,65 @@ def verify_signature_candidate(path, signer_entry):
     return fingerprint
 
 
+@contextmanager
+def signer_lock(directory):
+    import fcntl
+    lock_path = Path(directory) / ".allowed_signers.lock"
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        metadata = os.fstat(descriptor)
+        if not stat.S_ISREG(metadata.st_mode) or metadata.st_nlink != 1 or not trusted_file(lock_path, private=True):
+            raise ValueError("allowed_signers 锁文件权限不安全")
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def trust_signature_candidate(path, directory, signer_entry):
+    canonical, fingerprint = parse_signer_entry(signer_entry)
+    verify_signature_candidate(path, canonical)
+    directory = Path(directory)
+    with signer_lock(directory):
+        append_trusted_signer(directory, canonical)
+    return fingerprint
+
+
+def append_trusted_signer(directory, canonical):
+    signers = directory / "allowed_signers"
+    if not trusted_file(signers) or signers.stat().st_size > 1024 * 1024:
+        raise ValueError("allowed_signers 权限不安全或文件过大")
+    try:
+        existing = signers.read_text(encoding="ascii")
+    except (UnicodeDecodeError, OSError) as error:
+        raise ValueError("allowed_signers 不是有效的 ASCII 文本") from error
+    lines = [line.strip() for line in existing.splitlines() if line.strip()]
+    if any(line.split()[:3] == canonical.split() for line in lines):
+        return
+    if any(any(ord(character) < 32 or ord(character) == 127 for character in line) for line in lines):
+        raise ValueError("allowed_signers 含有控制字符")
+    content = existing
+    if content and not content.endswith("\n"):
+        content += "\n"
+    content += canonical + "\n"
+    descriptor, temporary = tempfile.mkstemp(prefix=signers.name + ".", dir=signers.parent)
+    try:
+        with os.fdopen(descriptor, "w", encoding="ascii") as output:
+            os.chmod(temporary, stat.S_IMODE(signers.stat().st_mode))
+            output.write(content)
+            output.flush()
+            os.fsync(output.fileno())
+        os.replace(temporary, signers)
+        if os.name == "posix":
+            parent_fd = os.open(signers.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(parent_fd)
+            finally:
+                os.close(parent_fd)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
 def read_signer_entry():
     raw = sys.stdin.buffer.read(8194)
     if len(raw) > 8192:
@@ -403,8 +717,7 @@ class WebDAV:
         return urllib.parse.urlunsplit((self.parsed.scheme, self.parsed.netloc, self.path, "", ""))
 
     def request(self, method, name="", body=None, headers=None):
-        stored_name = name.split(".upload-", 1)[0]
-        if name and (not MEMBER_PATTERN.fullmatch(stored_name) or stored_name.endswith(".keep") or (name != stored_name and not re.fullmatch(re.escape(stored_name) + r"\.upload-[a-f0-9]{32}", name))):
+        if name and not remote_name_valid(name, temporary=True):
             raise ValueError("WebDAV 文件名无效")
         connection_type = http.client.HTTPSConnection if self.parsed.scheme == "https" else http.client.HTTPConnection
         options = {"timeout": 60}
@@ -414,7 +727,7 @@ class WebDAV:
         request_headers = {"Authorization": self.authorization, "Accept-Encoding": "identity"}
         request_headers.update(headers or {})
         try:
-            connection.request(method, self.path + urllib.parse.quote(name, safe=""), body=body, headers=request_headers)
+            connection.request(method, self.path + urllib.parse.quote(name, safe="/"), body=body, headers=request_headers)
             response = connection.getresponse()
             if response.status not in (200, 201, 204, 207):
                 raise WebDAVStatusError(method, response.status)
@@ -463,34 +776,59 @@ class WebDAV:
     def directory_members(self, *, temporary=False):
         body = b'<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getlastmodified/></d:prop></d:propfind>'
         content = self.small_request("PROPFIND", body=body, headers={"Depth": "1", "Content-Type": "application/xml"}, limit=8 * 1024 * 1024)
-        root = parse_webdav_xml(content)
-        if root.tag != "{DAV:}multistatus":
-            raise ValueError("WebDAV 未返回 multistatus 列表")
         names = {}
         base_path = urllib.parse.unquote(self.path)
-        for entry in root.findall("{DAV:}response"):
-            href = urllib.parse.urlsplit(entry.findtext("{DAV:}href", ""))
-            if href.netloc and (href.netloc != self.parsed.netloc or href.scheme != self.parsed.scheme):
-                continue
-            if href.query or href.fragment:
-                continue
-            path = urllib.parse.unquote(href.path)
-            if not path.startswith("/"):
-                path = base_path + path
-            if not path.startswith(base_path):
-                continue
-            name = path[len(base_path):]
-            if temporary:
-                basename, separator, suffix = name.rpartition(".upload-")
-                if not separator or not MEMBER_PATTERN.fullmatch(basename) or not re.fullmatch(r"[a-f0-9]{32}", suffix):
+        collections = []
+
+        def collect(payload, prefix="", request_base=base_path):
+            root = parse_webdav_xml(payload)
+            if root.tag != "{DAV:}multistatus":
+                raise ValueError("WebDAV 未返回 multistatus 列表")
+            for entry in root.findall("{DAV:}response"):
+                href = urllib.parse.urlsplit(entry.findtext("{DAV:}href", ""))
+                if href.netloc and (href.netloc != self.parsed.netloc or href.scheme != self.parsed.scheme):
                     continue
-            elif not MEMBER_PATTERN.fullmatch(name):
-                continue
-            for propstat in entry.findall("{DAV:}propstat"):
-                status_text = propstat.findtext("{DAV:}status", "")
-                resource = propstat.find("{DAV:}prop/{DAV:}resourcetype")
-                if " 200 " in status_text and resource is not None and len(resource) == 0:
-                    names[name] = propstat.findtext("{DAV:}prop/{DAV:}getlastmodified")
+                if href.query or href.fragment:
+                    continue
+                path = urllib.parse.unquote(href.path)
+                if not path.startswith("/"):
+                    path = request_base + path
+                if not path.startswith(request_base):
+                    continue
+                name = prefix + path[len(request_base):].strip("/")
+                resource_type = None
+                modified = None
+                for propstat in entry.findall("{DAV:}propstat"):
+                    status_text = propstat.findtext("{DAV:}status", "")
+                    resource = propstat.find("{DAV:}prop/{DAV:}resourcetype")
+                    if " 200 " in status_text and resource is not None:
+                        resource_type = resource
+                        modified = propstat.findtext("{DAV:}prop/{DAV:}getlastmodified")
+                        break
+                if resource_type is not None and resource_type.find("{DAV:}collection") is not None:
+                    if name and "/" not in name and remote_name_valid(name):
+                        collections.append(name)
+                    continue
+                if resource_type is None:
+                    continue
+                if temporary:
+                    basename, separator, suffix = name.rpartition(".upload-")
+                    if not separator or not remote_name_valid(name, temporary=True):
+                        continue
+                elif not remote_name_valid(name):
+                    continue
+                names[name] = modified
+
+        collect(content)
+        for collection in collections:
+            child_body = self.small_request(
+                "PROPFIND", collection + "/",
+                body=body,
+                headers={"Depth": "1", "Content-Type": "application/xml"},
+                limit=8 * 1024 * 1024,
+            )
+            child_base = base_path + collection + "/"
+            collect(child_body, collection + "/", child_base)
         return names
 
     def cleanup_uploads(self):
@@ -510,11 +848,20 @@ class WebDAV:
     def list_archives(self, *, manifests=False):
         names = self.list_members()
         suffix = ".manifest.json.age" if manifests else ".tar.gz.age"
-        matches = (name for name in names if name.endswith(suffix) and name + ".sha256" in names)
+        matches = set()
+        for name in names:
+            if not name.endswith(suffix) or name + ".sha256" not in names:
+                continue
+            try:
+                canonical = archive_leaf(name) if not manifests else member_leaf(name)
+            except ValueError:
+                continue
+            matches.add(canonical)
         return sorted(matches, key=lambda name: re.search(r"\d{8}-\d{6}", name)[0], reverse=True)
 
     def verify_retention_group(self, name, names, signing_directory):
-        members = members_for(name)
+        remote_archive = resolve_remote_archive(names, name)
+        members = remote_members_for(remote_archive)
         if not all(member in names for member in members):
             raise ValueError("远端备份组不完整")
         signers = Path(signing_directory) / "allowed_signers"
@@ -523,13 +870,24 @@ class WebDAV:
         with tempfile.TemporaryDirectory(prefix="vw-retention-") as temporary:
             for member in (members[0], members[2]):
                 checksum = self.small_request("GET", member + ".sha256")
-                expected = checksum_value(checksum, member)
-                signature = Path(temporary) / (member + ".sig")
+                expected = checksum_value(checksum, member_leaf(member))
+                signature = Path(temporary) / (Path(member).name + ".sig")
                 signature.write_bytes(self.small_request("GET", member + ".sha256.sig"))
                 if not check_payload_signature(checksum, signature, signers):
                     raise ValueError("远端备份签名不可信")
                 if self.remote_digest(member) != expected:
                     raise ValueError("远端备份内容不匹配")
+
+    def matching_replica(self, path, names):
+        canonical = archive_name_for_local_path(path)
+        remote_name = resolve_remote_archive(names, canonical)
+        if any(marker in names for marker in remote_keep_names(remote_name)):
+            return False
+        expected_members = members_for(canonical)
+        if path.name not in expected_members:
+            return False
+        remote_member = remote_members_for(remote_name)[expected_members.index(path.name)]
+        return remote_member in names and file_digest(path) == self.remote_digest(remote_member)
 
     def prune(self, local_directory, days, minimum, pending=None, *, local_days=None, signing_directory=SIGNING_DIRECTORY):
         if days < 0 or minimum < 1 or (local_days is not None and local_days < 1):
@@ -538,14 +896,13 @@ class WebDAV:
         if days == 0:
             if local_days is not None:
                 names = self.list_members()
-                def remote_replica(path):
-                    name = MEMBER_PATTERN.fullmatch(path.name)[1] + ".tar.gz.age"
-                    return not any(member + ".keep" in names for member in members_for(name)) and path.name in names and file_digest(path) == self.remote_digest(path.name)
-                prune_local(local_directory, local_days, replica=remote_replica, pending=pending)
+                prune_local(local_directory, local_days, replica=lambda path: self.matching_replica(path, names), pending=pending)
             return
         names = self.list_members()
         archives = sorted(
-            (name for name in names if name.startswith("vw-") and ARCHIVE_PATTERN.fullmatch(name) and name + ".sha256" in names),
+            {archive_leaf(name) for name in names
+             if name.endswith(".tar.gz.age") and name + ".sha256" in names
+             and archive_leaf(name).startswith("vw-")},
             reverse=True,
         )
         cutoff = time.time() - (days + 1) * 86400
@@ -566,9 +923,12 @@ class WebDAV:
             print("WebDAV 清理跳过：没有保留期内的完整可信备份。", file=sys.stderr)
             return
         protected = set(verified)
+        removed = set()
         for name in archives:
-            members = members_for(name)
-            if name in protected or name >= verified[-1] or queued(pending, name) or any(member + ".keep" in names or os.path.lexists(local_directory / (member + ".keep")) for member in members):
+            remote_name = resolve_remote_archive(names, name)
+            members = remote_members_for(remote_name)
+            local_name = archive_leaf(name)
+            if name in protected or name >= verified[-1] or queued(pending, local_name) or any(marker in names for marker in remote_keep_names(remote_name)) or any(os.path.lexists(path) for path in local_keep_paths(local_directory, local_name)):
                 continue
             stamp = re.search(r"\d{8}-\d{6}", name)[0]
             if datetime.strptime(stamp, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp() >= cutoff:
@@ -577,20 +937,18 @@ class WebDAV:
                 self.verify_retention_group(name, names, signing_directory)
                 self.delete_remote(name)
                 names.difference_update(members)
+                removed.add(name)
                 print(f"WebDAV 已清理：{name}")
             except (OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError):
                 print(f"WebDAV 清理未完成，停止删除该组剩余文件：{name}", file=sys.stderr)
         if local_days is not None:
             def replica_check(path):
-                name = MEMBER_PATTERN.fullmatch(path.name)[1] + ".tar.gz.age"
-                members = members_for(name)
-                if any(member + ".keep" in names for member in members):
-                    return False
-                if path.name in names:
-                    return file_digest(path) == self.remote_digest(path.name)
-                stamp = re.search(r"\d{8}-\d{6}", name)[0]
-                expired = datetime.strptime(stamp, "%Y%m%d-%H%M%S").replace(tzinfo=timezone.utc).timestamp() < cutoff
-                return expired and name < verified[-1] and name not in protected
+                canonical = archive_name_for_local_path(path)
+                try:
+                    remote_name = resolve_remote_archive(names, canonical)
+                except ValueError:
+                    return canonical in removed
+                return self.matching_replica(path, names)
             prune_local(local_directory, local_days, replica=replica_check, pending=pending)
 
     def remote_digest(self, name):
@@ -604,7 +962,10 @@ class WebDAV:
             connection.close()
 
     def upload_file(self, path, expected):
-        temporary = path.name + ".upload-" + uuid.uuid4().hex
+        return self.upload_file_as(path, path.name, expected)
+
+    def upload_file_as(self, path, remote_name, expected):
+        temporary = remote_name + ".upload-" + uuid.uuid4().hex
         try:
             with path.open("rb") as source:
                 connection, response = self.request("PUT", temporary, source, {
@@ -618,13 +979,13 @@ class WebDAV:
                     connection.close()
             if self.remote_digest(temporary) != expected:
                 raise ValueError("WebDAV 上传后回读 SHA256 不匹配，本地密文已保留")
-            destination = urllib.parse.urlunsplit((self.parsed.scheme, self.parsed.netloc, self.path + urllib.parse.quote(path.name), "", ""))
+            destination = urllib.parse.urlunsplit((self.parsed.scheme, self.parsed.netloc, self.path + urllib.parse.quote(remote_name, safe="/"), "", ""))
             try:
                 self.small_request("MOVE", temporary, headers={"Destination": destination, "Overwrite": "F"})
             except WebDAVStatusError as error:
-                if error.status != 412 or self.remote_digest(path.name) != expected:
+                if error.status != 412 or self.remote_digest(remote_name) != expected:
                     raise
-            if self.remote_digest(path.name) != expected:
+            if self.remote_digest(remote_name) != expected:
                 raise ValueError("WebDAV 发布后的文件核验失败")
         finally:
             try:
@@ -637,7 +998,24 @@ class WebDAV:
         verify_local(archive)
         self.ensure_directory()
         self.cleanup_uploads()
-        members = members_for(archive.name)
+        archive_name = archive_leaf(archive.name)
+        members = members_for(archive_name)
+        remote_prefix = group_name(archive_name) + "/"
+        if archive.parent.name == group_name(archive_name):
+            remote_prefix = archive.parent.name + "/"
+        existing_names = self.list_members()
+        legacy_exists = any(member in existing_names for member in members)
+        grouped_exists = any(remote_prefix + member in existing_names for member in members)
+        if legacy_exists:
+            if grouped_exists:
+                raise ValueError("远端同名备份存在两种布局，拒绝不明确的补传")
+            remote_prefix = ""
+        else:
+            try:
+                self.small_request("MKCOL", remote_prefix.rstrip("/"))
+            except WebDAVStatusError as create_error:
+                if create_error.status not in (405, 409, 501):
+                    raise
         pairs = [(members[0], members[1])]
         manifest = archive.parent / members[2]
         manifest_checksum = archive.parent / members[3]
@@ -657,8 +1035,9 @@ class WebDAV:
                 if not regular_file(path):
                     raise ValueError("备份组包含非普通文件")
                 expected = file_digest(path)
+                remote_name = remote_prefix + name
                 try:
-                    existing = self.remote_digest(name)
+                    existing = self.remote_digest(remote_name)
                 except WebDAVStatusError as error:
                     if error.status != 404:
                         raise
@@ -666,16 +1045,17 @@ class WebDAV:
                     if existing != expected:
                         raise ValueError("远端存在同名不同内容文件，上传已停止")
                     continue
-                pending.append((path, expected))
-        for path, expected in pending:
-            self.upload_file(path, expected)
+                pending.append((path, remote_name, expected))
+        for path, remote_name, expected in pending:
+            self.upload_file_as(path, remote_name, expected)
 
     def delete_remote(self, name):
-        require_archive(name)
         names = self.list_members()
-        if any(member + ".keep" in names for member in members_for(name)):
+        remote_name = resolve_remote_archive(names, name)
+        members = remote_members_for(remote_name)
+        if any(marker in names for marker in remote_keep_names(remote_name)):
             raise ValueError("该 WebDAV 备份组受 .keep 保护")
-        for member in members_for(name):
+        for member in members:
             try:
                 connection, response = self.request("DELETE", member)
                 connection.close()
@@ -684,6 +1064,73 @@ class WebDAV:
             except WebDAVStatusError as error:
                 if error.status != 404:
                     raise
+        group = remote_group_path(remote_name)
+        if group:
+            self.remove_empty_group(group)
+
+    def remove_empty_group(self, group):
+        body = b'<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>'
+        content = self.small_request("PROPFIND", group + "/", body=body,
+                                     headers={"Depth": "1", "Content-Type": "application/xml"}, limit=8 * 1024 * 1024)
+        root = parse_webdav_xml(content)
+        if root.tag != "{DAV:}multistatus":
+            raise ValueError("WebDAV 未返回有效目录列表，保留目录")
+        expected = urllib.parse.unquote(self.path) + group
+        confirmed_collection = False
+        for response in root.findall("{DAV:}response"):
+            href = urllib.parse.urlsplit(response.findtext("{DAV:}href", ""))
+            path = urllib.parse.unquote(href.path).rstrip("/")
+            if (href.netloc and (href.netloc != self.parsed.netloc or href.scheme != self.parsed.scheme)) or href.query or href.fragment or path != expected:
+                return
+            for propstat in response.findall("{DAV:}propstat"):
+                if " 200 " in propstat.findtext("{DAV:}status", "") and propstat.find("{DAV:}prop/{DAV:}resourcetype/{DAV:}collection") is not None:
+                    confirmed_collection = True
+        if not confirmed_collection:
+            return
+        self.small_request("DELETE", group + "/")
+
+    def set_keep(self, name, protected):
+        names = self.list_members()
+        remote_name = resolve_remote_archive(names, name)
+        if protected:
+            group = remote_group_path(remote_name)
+            marker = group + "/.keep" if group else archive_leaf(name) + ".keep"
+            if marker not in names:
+                self.upload_bytes(marker, b"Protected by Vaultwarden Backup Manager\n")
+        else:
+            for marker in remote_keep_names(remote_name):
+                try:
+                    self.small_request("DELETE", marker)
+                except WebDAVStatusError as error:
+                    if error.status != 404:
+                        raise
+
+    def upload_bytes(self, remote_name, content):
+        temporary = remote_name + ".upload-" + uuid.uuid4().hex
+        try:
+            connection, response = self.request("PUT", temporary, content, {
+                "Content-Length": str(len(content)),
+                "Content-Type": "text/plain",
+                "If-None-Match": "*",
+            })
+            response.read(4096)
+            connection.close()
+            expected = hashlib.sha256(content).hexdigest()
+            if self.remote_digest(temporary) != expected:
+                raise ValueError("WebDAV 临时保护标记回读失败")
+            destination = urllib.parse.urlunsplit((self.parsed.scheme, self.parsed.netloc, self.path + urllib.parse.quote(remote_name, safe="/"), "", ""))
+            try:
+                self.small_request("MOVE", temporary, headers={"Destination": destination, "Overwrite": "F"})
+            except WebDAVStatusError as error:
+                if error.status != 412 or self.remote_digest(remote_name) != expected:
+                    raise
+            if self.remote_digest(remote_name) != expected:
+                raise ValueError("WebDAV 保护标记发布后回读失败")
+        finally:
+            try:
+                self.small_request("DELETE", temporary)
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
 
     def get_signature(self, name):
         try:
@@ -694,15 +1141,19 @@ class WebDAV:
             return None
 
     def download(self, name, directory, min_free_mb=0):
-        require_archive(name)
+        archive_name = archive_leaf(name)
+        remote_name_set = self.list_members()
+        remote_archive = resolve_remote_archive(remote_name_set, archive_name)
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         if any(directory.iterdir()):
             raise ValueError("WebDAV 下载目录必须为空")
-        checksum = self.small_request("GET", name + ".sha256")
-        expected = checksum_value(checksum, name)
-        target = directory / name
-        connection, response = self.request("GET", name)
+        remote_members = remote_members_for(remote_archive)
+        checksum_name = remote_members[1]
+        checksum = self.small_request("GET", checksum_name)
+        expected = checksum_value(checksum, archive_name)
+        target = directory / archive_name
+        connection, response = self.request("GET", remote_archive)
         try:
             reserve_bytes = int(min_free_mb) * 1024 * 1024
             if reserve_bytes < 0:
@@ -728,38 +1179,42 @@ class WebDAV:
                 raise ValueError("WebDAV 下载长度与 Content-Length 不符")
             if digest.hexdigest() != expected:
                 raise ValueError("WebDAV 下载 SHA256 不匹配")
-            checksum_path = directory / (name + ".sha256")
+            checksum_path = directory / (archive_name + ".sha256")
             with checksum_path.open("xb") as output:
                 os.chmod(checksum_path, 0o600)
                 output.write(checksum)
-            signature = self.get_signature(name)
+            signature = self.get_signature(remote_members[0])
             if signature is not None:
-                (directory / (name + ".sha256.sig")).write_bytes(signature)
+                (directory / (archive_name + ".sha256.sig")).write_bytes(signature)
             verify_local(target)
         except BaseException:
             target.unlink(missing_ok=True)
-            (directory / (name + ".sha256")).unlink(missing_ok=True)
-            (directory / (name + ".sha256.sig")).unlink(missing_ok=True)
+            (directory / (archive_name + ".sha256")).unlink(missing_ok=True)
+            (directory / (archive_name + ".sha256.sig")).unlink(missing_ok=True)
             raise
         finally:
             connection.close()
         return target
 
     def download_manifest(self, archive_name, directory):
-        require_archive(archive_name)
+        archive_name = archive_leaf(archive_name)
+        remote_name_set = self.list_members()
+        remote_prefix = resolve_remote_group(remote_name_set, archive_name)
         directory = Path(directory)
         directory.mkdir(mode=0o700, parents=True, exist_ok=True)
         manifest = archive_name.removesuffix(".tar.gz.age") + ".manifest.json.age"
         checksum = manifest + ".sha256"
-        content = self.small_request("GET", checksum)
+        remote_members = [remote_prefix + member for member in members_for(archive_name)]
+        remote_checksum = remote_members[3]
+        content = self.small_request("GET", remote_checksum)
         expected = checksum_value(content, manifest)
         target = directory / manifest
         checksum_path = directory / checksum
-        payload = self.small_request("GET", manifest, limit=MANIFEST_LIMIT)
+        payload = self.small_request("GET", remote_members[2], limit=MANIFEST_LIMIT)
         if hashlib.sha256(payload).hexdigest() != expected:
             raise ValueError("部署清单 SHA256 不匹配")
         created = []
-        signature = self.get_signature(manifest)
+        signature = self.get_signature(remote_members[2])
         files = [(target, payload), (checksum_path, content)]
         if signature is not None:
             files.append((directory / (manifest + ".sha256.sig"), signature))
@@ -903,20 +1358,27 @@ def commit_wizard_config(staged_config, config_path, staged_webdav, webdav_path)
 
 
 def main():
-    sys.stdout.reconfigure(newline="\n")
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default=DEFAULT_CONFIG)
+    parser.add_argument("--config", default=os.environ.get("VW_WEBDAV_CONFIG_FILE", DEFAULT_CONFIG))
     parser.add_argument("--signing-dir", default=SIGNING_DIRECTORY, type=Path)
     commands = parser.add_subparsers(dest="command", required=True)
     listing = commands.add_parser("local-list")
     listing.add_argument("directory")
     listing.add_argument("--archives", action="store_true")
     listing.add_argument("--manifests", action="store_true")
+    local_path = commands.add_parser("local-path")
+    local_path.add_argument("directory")
+    local_path.add_argument("name")
     deletion = commands.add_parser("local-delete")
     deletion.add_argument("directory")
     deletion.add_argument("name")
     deletion.add_argument("--data-dir", required=True)
     deletion.add_argument("--repo-dir", required=True)
+    local_keep = commands.add_parser("local-keep")
+    local_keep.add_argument("directory")
+    local_keep.add_argument("name")
+    local_keep.add_argument("action", choices=("protect", "unprotect"))
     prune = commands.add_parser("prune-local")
     prune.add_argument("directory")
     prune.add_argument("retention_days", type=int)
@@ -931,11 +1393,18 @@ def main():
     remote_prune.add_argument("minimum", type=int)
     remote_prune.add_argument("--pending", type=Path)
     remote_prune.add_argument("--local-days", type=int)
+    github_prune = commands.add_parser("prune-github")
+    github_prune.add_argument("directory", type=Path)
+    github_prune.add_argument("days", type=int)
+    github_prune.add_argument("local_directory", type=Path)
+    github_prune.add_argument("--pending", type=Path)
     commands.add_parser("init-signing")
     commands.add_parser("check-signing").add_argument("--deploy-key")
     commands.add_parser("sign").add_argument("path", type=Path)
     commands.add_parser("verify-signature").add_argument("path", type=Path)
     commands.add_parser("verify-signature-candidate").add_argument("path", type=Path)
+    trust_candidate = commands.add_parser("trust-signature-candidate")
+    trust_candidate.add_argument("path", type=Path)
     verify = commands.add_parser("verify")
     verify.add_argument("archive")
     member_verify = commands.add_parser("verify-member")
@@ -951,6 +1420,9 @@ def main():
     upload.add_argument("archive")
     remote_delete = commands.add_parser("remote-delete")
     remote_delete.add_argument("name")
+    remote_keep = commands.add_parser("remote-keep")
+    remote_keep.add_argument("name")
+    remote_keep.add_argument("action", choices=("protect", "unprotect"))
     download = commands.add_parser("download")
     download.add_argument("name")
     download.add_argument("directory")
@@ -962,7 +1434,7 @@ def main():
     if args.command == "local-list":
         for row in local_sets(args.directory):
             if args.manifests:
-                manifest = Path(args.directory) / members_for(row["name"])[2]
+                manifest = local_member_path(args.directory, row["name"], members_for(row["name"])[2])
                 if regular_file(manifest) and regular_file(Path(str(manifest) + ".sha256")):
                     print(manifest.name)
                 continue
@@ -971,16 +1443,26 @@ def main():
                     print(row["name"])
             else:
                 protection = "已保护" if row["protected"] else "可删除"
-                if not all(regular_file(path) for path in Path(args.directory).iterdir() if (match := MEMBER_PATTERN.fullmatch(path.name)) and match[1] == row["name"].removesuffix(".tar.gz.age")):
+                if not all(regular_file(path) for path in local_group_paths(args.directory, row["name"])):
                     protection = "文件类型异常"
                 state = "可校验" if row["ready"] else "配套缺失"
                 print(f'{row["name"]}\t{row["bytes"]}\t{row["files"]}\t{row["kind"]}\t{protection}\t{state}')
+    elif args.command == "local-path":
+        canonical = archive_name_for_local_path(Path(args.name))
+        if args.name not in members_for(canonical):
+            raise ValueError("备份成员名称无效")
+        print(local_member_path(args.directory, canonical, args.name))
     elif args.command == "local-delete":
         print(f"已删除 {delete_local(args.directory, args.name, args.data_dir, args.repo_dir)} 个本地文件")
+    elif args.command == "local-keep":
+        set_local_keep(args.directory, args.name, args.action == "protect")
+        print("本地备份组已永久保留" if args.action == "protect" else "本地备份组已取消永久保留")
     elif args.command == "prune-local":
         replica_check = None
         if args.replica:
-            replica_check = lambda path: regular_file(args.replica / path.name) and file_digest(path) == file_digest(args.replica / path.name)
+            def replica_check(path):
+                replica_path = local_member_path(args.replica, archive_name_for_local_path(path), path.name)
+                return regular_file(replica_path) and file_digest(path) == file_digest(replica_path)
         elif args.replica_git:
             repo, commit = args.replica_git
             if not re.fullmatch(r"[a-f0-9]{40,64}", commit):
@@ -989,9 +1471,12 @@ def main():
         elif args.webdav:
             remote = WebDAV(load_webdav_config(args.config))
             remote_names = remote.list_members()
-            replica_check = lambda path: path.name in remote_names and path.name + ".keep" not in remote_names and remote.remote_digest(path.name) == file_digest(path)
+            replica_check = lambda path: remote.matching_replica(path, remote_names)
         removed = prune_local(args.directory, args.retention_days, replica=replica_check, pending=args.pending)
         print(f"已按保留期限清理 {len(removed)} 组本地常规备份")
+    elif args.command == "prune-github":
+        for name in prune_github(args.directory, args.days, args.local_directory, args.signing_dir, args.pending):
+            sys.stdout.write(name + "\0")
     elif args.command == "init-signing":
         initialize_signing(args.signing_dir)
     elif args.command == "check-signing":
@@ -1002,6 +1487,8 @@ def main():
         verify_signature(args.path, args.signing_dir)
     elif args.command == "verify-signature-candidate":
         print(verify_signature_candidate(args.path, read_signer_entry()))
+    elif args.command == "trust-signature-candidate":
+        print(trust_signature_candidate(args.path, args.signing_dir, read_signer_entry()))
     elif args.command == "verify":
         verify_local(Path(args.archive))
     elif args.command == "verify-member":
@@ -1025,6 +1512,9 @@ def main():
         elif args.command == "remote-delete":
             client.delete_remote(args.name)
             print("WebDAV 备份组已删除")
+        elif args.command == "remote-keep":
+            client.set_keep(args.name, args.action == "protect")
+            print("WebDAV 备份组已永久保留" if args.action == "protect" else "WebDAV 备份组已取消永久保留")
         elif args.command == "prune-webdav":
             client.prune(args.directory, args.days, args.minimum, args.pending, local_days=args.local_days, signing_directory=args.signing_dir)
         elif args.command == "download":

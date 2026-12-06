@@ -66,7 +66,7 @@ select_source_archive() {
       done
       python3 "$STORAGE_TOOL" local-list "$repo_tmp" "$list_option" > "$listing" || return 1
       choose_backup_name "$listing" || return $?
-      SELECTED_ARCHIVE="$repo_tmp/$SELECTED_NAME"
+      SELECTED_ARCHIVE=$(python3 "$STORAGE_TOOL" local-path "$repo_tmp" "$SELECTED_NAME") || return 1
       ;;
     local|local-fixed)
       local source_listing="$temp_root/local-archives.txt"
@@ -76,7 +76,7 @@ select_source_archive() {
       else
         choose_backup_name "$source_listing" || return $?
       fi
-      SELECTED_ARCHIVE="$BACKUP_DIR/$SELECTED_NAME"
+      SELECTED_ARCHIVE=$(python3 "$STORAGE_TOOL" local-path "$BACKUP_DIR" "$SELECTED_NAME") || return 1
       ;;
     webdav)
       vw_require_free_space "$temp_root" "$((MIN_FREE_MB * 1024 * 1024))" "WebDAV 下载临时目录" || return 1
@@ -292,7 +292,8 @@ restore_from_github() (
     rm -rf -- "$staging" "$temp_root"
     return 1
   fi
-  rollback_archive="$BACKUP_DIR/pre-restore-${timestamp}.tar.gz.age"
+  rollback_archive="$BACKUP_DIR/pre-restore-${timestamp}/pre-restore-${timestamp}.tar.gz.age"
+  mkdir -- "${rollback_archive%/*}" && chmod 700 -- "${rollback_archive%/*}" || { err "恢复前快照目录已存在或无法创建。"; return 1; }
   if [[ -e "$rollback_archive" ]]; then err "恢复前快照文件已存在：$rollback_archive"; return 1; fi
   vw_perf_stage_end success
 
@@ -360,9 +361,9 @@ restore_from_github() (
     fi
     return 1
   fi
-  (cd "$BACKUP_DIR" && sha256sum "$(basename "$rollback_archive")" > "$(basename "$rollback_archive").sha256")
+  (cd "${rollback_archive%/*}" && sha256sum "$(basename "$rollback_archive")" > "$(basename "$rollback_archive").sha256")
   python3 "$STORAGE_TOOL" sign "$rollback_archive" || { err "回滚快照签名失败，生产数据尚未替换。"; return 1; }
-  if ! (cd "$BACKUP_DIR" && sha256sum -c "$(basename "$rollback_archive").sha256") || ! age -d -i "$identity" "$rollback_archive" | tar -tzf - >/dev/null; then
+  if ! (cd "${rollback_archive%/*}" && sha256sum -c "$(basename "$rollback_archive").sha256") || ! age -d -i "$identity" "$rollback_archive" | tar -tzf - >/dev/null; then
     err "恢复前回滚快照校验失败，生产数据尚未替换。"
     rm -f -- "$rollback_archive" "$rollback_archive.sha256" "$rollback_archive.sha256.sig"
     if ((was_running == 1)); then

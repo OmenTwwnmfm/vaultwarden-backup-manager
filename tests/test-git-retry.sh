@@ -89,7 +89,7 @@ if upload_snapshot github "$BACKUP_DIR/$archive_name"; then exit 1; fi
 git -C "$REPO_DIR" reset -q -- other.txt
 if upload_snapshot github "$BACKUP_DIR/$archive_name"; then exit 1; fi
 git -C "$REPO_DIR" diff --cached --quiet
-cmp "$BACKUP_DIR/$archive_name" "$REPO_DIR/$archive_name"
+cmp "$BACKUP_DIR/$archive_name" "$REPO_DIR/${archive_name%.tar.gz.age}/$archive_name"
 [[ ! -e "$VW_TEST_INJECTED" ]]
 rm -- "$TMP/hooks/pre-commit"
 
@@ -99,8 +99,18 @@ git -C "$TMP/repo" show-ref --verify --quiet refs/heads/main
 history="$(git -C "$TMP/repo" log --oneline --all)"
 grep -Fq 'Concurrent remote change' <<<"$history"
 git -C "$TMP/remote.git" show refs/heads/main:README >/dev/null
-git -C "$TMP/remote.git" show "refs/heads/main:$archive_name" >/dev/null
+git -C "$TMP/remote.git" show "refs/heads/main:${archive_name%.tar.gz.age}/$archive_name" >/dev/null
 git -C "$TMP/remote.git" show refs/heads/main:remote-change.txt >/dev/null
 [[ "$(git -C "$TMP/remote.git" log -1 --format='%an|%cn' main)" == 'Vaultwarden Backup|Vaultwarden Backup' ]]
 echo 'PASS: rejected commit leaves the index clean, unrelated staging is preserved, and Git identity needs no setup'
 echo 'PASS: GitHub push retry refreshes the remote and rebases before retrying'
+
+git -C "$REPO_DIR" mv "${archive_name%.tar.gz.age}/$archive_name" "$archive_name"
+for member in "$archive_name.sha256" "$archive_name.sha256.sig" "vw-20261127-120000.manifest.json.age" "vw-20261127-120000.manifest.json.age.sha256" "vw-20261127-120000.manifest.json.age.sha256.sig"; do
+  git -C "$REPO_DIR" mv "${archive_name%.tar.gz.age}/$member" "$member"
+done
+git -C "$REPO_DIR" -c user.name=Tester -c user.email=test@example.invalid commit -qm 'Legacy flat backup fixture'
+git -C "$REPO_DIR" push --quiet origin main
+upload_snapshot github "$BACKUP_DIR/$archive_name"
+[[ -f "$REPO_DIR/$archive_name" && ! -f "$REPO_DIR/${archive_name%.tar.gz.age}/$archive_name" ]]
+echo 'PASS: pending legacy upload stays flat and verifies without migration'

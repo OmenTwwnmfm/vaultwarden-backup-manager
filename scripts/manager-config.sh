@@ -537,13 +537,18 @@ accept_backup_signature() {
           continue
         }
         printf '候选签名者 SHA256 指纹：%s\n' "$fingerprint"
-        warn "请通过旧 VPS、离线记录或其他可信渠道核对该指纹；该公钥仅用于本次操作，不会保存或追加 allowed_signers。"
-        read_choice response "确认该公钥来源可信，并仅用于本次操作？yes/no" "no" yes no || return 2
+        warn "请通过旧 VPS、离线记录或其他可信渠道核对该指纹。确认后会将公钥追加到 allowed_signers，供后续验签使用。"
+        read_choice response "确认该公钥来源可信并加入 allowed_signers？yes/no" "no" yes no || return 2
         if [[ "$response" == yes ]]; then
+          if ! printf '%s\n' "$candidate" | python3 "$STORAGE_TOOL" --signing-dir "${BACKUP_SIGNING_DIR:-/etc/vaultwarden-backup-signing}" trust-signature-candidate "$file" >/dev/null; then
+            err "公钥验签通过但写入 allowed_signers 失败；本次操作停止，未使用该公钥继续。"
+            return 1
+          fi
           VW_TRUSTED_SIGNER="$candidate"
+          ok "公钥已验证并加入 allowed_signers。"
           return 0
         fi
-        warn "未确认信任；请重新提供正确的公钥，或输入 0 返回。"
+        warn "未确认信任；该公钥未保存。请重新提供正确的公钥，或输入 0 返回。"
       done
       ;;
     *) return 1 ;;

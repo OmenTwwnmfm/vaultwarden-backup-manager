@@ -177,7 +177,7 @@ for outcome in success failed online dual both-failed both-success both-schedule
   if [[ "$outcome" == dual ]]; then
     grep -Fxq 'REMOTE_VERIFIED_GITHUB=true' "$TMP/dual/state/last-result.env"
     grep -Fxq 'REMOTE_VERIFIED_WEBDAV=false' "$TMP/dual/state/last-result.env"
-    [[ "$(git -C "$dual_remote" ls-tree --name-only main | wc -l)" -eq 6 ]]
+    [[ "$(git -C "$dual_remote" ls-tree -r --name-only main | wc -l)" -eq 6 ]]
     sleep 1
     : > "$TMP/order"
     VW_TEST_UPLOAD_FAIL=0 VW_CONFIG_FILE="$TMP/config" VW_COMMON_LIB="$TMP/common.sh" \
@@ -190,9 +190,9 @@ for outcome in success failed online dual both-failed both-success both-schedule
   if [[ "$outcome" == both-success || "$outcome" == both-scheduled ]]; then
     grep -Fxq 'REMOTE_VERIFIED_GITHUB=true' "$TMP/$outcome/state/last-result.env"
     grep -Fxq 'REMOTE_VERIFIED_WEBDAV=true' "$TMP/$outcome/state/last-result.env"
-    [[ "$(git -C "$dual_remote" ls-tree --name-only main | wc -l)" -eq 6 ]]
-    for snapshot in "$TMP/$outcome/backups/"*; do
-      git -C "$dual_remote" show "main:${snapshot##*/}" | cmp - "$snapshot"
+    [[ "$(git -C "$dual_remote" ls-tree -r --name-only main | wc -l)" -eq 6 ]]
+    for snapshot in "$TMP/$outcome/backups/"*/*; do
+      git -C "$dual_remote" show "main:${snapshot#"$TMP/$outcome/backups/"}" | cmp - "$snapshot"
     done
   fi
 done

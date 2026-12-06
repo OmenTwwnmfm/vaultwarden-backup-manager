@@ -3,9 +3,9 @@
 # This script does NOT install Docker, Vaultwarden, HTTPS, or reverse proxy.
 set -Eeuo pipefail
 umask 077
-unset VW_CONFIG_FILE VW_LOG_FILE VW_LOCK_FILE VW_STATE_DIR VW_COMMON_LIB VW_MANIFEST_TOOL VW_ARCHIVE_CHECK_TOOL VW_MIN_FREE_MB VW_PERF_FILE VW_PERF_LOCK_FILE VW_DIAG_REPORT_DIR
+unset VW_CONFIG_FILE VW_LOG_FILE VW_LOCK_FILE VW_STATE_DIR VW_COMMON_LIB VW_MANIFEST_TOOL VW_ARCHIVE_CHECK_TOOL VW_MIN_FREE_MB VW_PERF_FILE VW_PERF_LOCK_FILE VW_DIAG_REPORT_DIR VW_WEBDAV_CONFIG_FILE
 
-VERSION="1.7.0"
+VERSION="1.7.1"
 CONFIG_FILE="/etc/vaultwarden-backup.conf"
 BACKUP_SCRIPT="/usr/local/sbin/vw-backup.sh"
 RESTORE_SCRIPT="/usr/local/sbin/vw-restore-prepare.sh"
@@ -156,7 +156,6 @@ sections = [
         "[09] 隔离恢复演练（GitHub / 本地 / WebDAV）"]),
     ("04 · 存储与保留", [
         "[10] 历史备份文件管理（GitHub / 本地 / WebDAV）",
-        "[11] 查看 / 删除本地备份（本地）",
         "[12] 配置 WebDAV 连接（WebDAV）",
         "[13] 上传 / 补传 WebDAV 备份（WebDAV）"]),
     ("05 · 自动化与安全", [
@@ -223,7 +222,6 @@ main_menu() {
       8|08) restore_from_github choose || pause ;;
       9|09) restore_rehearsal || true; pause ;;
       10) manage_backup_history || pause ;;
-      11) manage_local_backups || pause ;;
       12) configure_webdav || true; pause ;;
       13) upload_local_webdav || pause ;;
       14) install_systemd_timer || pause ;;

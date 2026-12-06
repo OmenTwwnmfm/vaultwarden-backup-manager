@@ -74,8 +74,15 @@ class DAVHandler(http.server.BaseHTTPRequestHandler):
         if not self.authorized():
             return
         self.rfile.read(int(self.headers.get("Content-Length", "0")))
-        if urllib.parse.unquote(self.path) != self.server.base:
+        requested = urllib.parse.unquote(self.path)
+        if not requested.startswith(self.server.base):
             self.send_error(400)
+            return
+        relative = requested[len(self.server.base):].strip("/")
+        if relative and not requested.endswith("/"):
+            self.send_response(301)
+            self.send_header("Location", self.path + "/")
+            self.end_headers()
             return
         root = ET.Element("{DAV:}multistatus")
         if self.headers.get("Depth") == "0":
@@ -91,14 +98,38 @@ class DAVHandler(http.server.BaseHTTPRequestHandler):
         if self.headers.get("Depth") != "1":
             self.send_error(400)
             return
+        prefix = (relative + "/") if relative else ""
+        response = ET.SubElement(root, "{DAV:}response")
+        ET.SubElement(response, "{DAV:}href").text = urllib.parse.quote(self.server.base + prefix)
+        propstat = ET.SubElement(response, "{DAV:}propstat")
+        ET.SubElement(propstat, "{DAV:}status").text = "HTTP/1.1 200 OK"
+        prop = ET.SubElement(propstat, "{DAV:}prop")
+        resource = ET.SubElement(prop, "{DAV:}resourcetype")
+        ET.SubElement(resource, "{DAV:}collection")
+        children = set()
         for name in self.server.files:
+            if not name.startswith(prefix):
+                continue
+            remainder = name[len(prefix):]
+            if "/" in remainder:
+                children.add(remainder.split("/", 1)[0] + "/")
+            else:
+                children.add(remainder)
+        for collection in getattr(self.server, "collections", set()):
+            if collection.startswith(prefix) and collection != prefix:
+                remainder = collection[len(prefix):]
+                if "/" not in remainder.strip("/"):
+                    children.add(remainder.rstrip("/") + "/")
+        for name in sorted(children):
             response = ET.SubElement(root, "{DAV:}response")
-            ET.SubElement(response, "{DAV:}href").text = urllib.parse.quote(self.server.base + name)
+            ET.SubElement(response, "{DAV:}href").text = urllib.parse.quote(self.server.base + prefix + name)
             propstat = ET.SubElement(response, "{DAV:}propstat")
             ET.SubElement(propstat, "{DAV:}status").text = "HTTP/1.1 200 OK"
             prop = ET.SubElement(propstat, "{DAV:}prop")
-            ET.SubElement(prop, "{DAV:}resourcetype")
-        for href in ("https://evil.invalid/" + NAME, self.server.base + "../" + NAME, self.server.base + "nested/" + NAME):
+            resource = ET.SubElement(prop, "{DAV:}resourcetype")
+            if name.endswith("/"):
+                ET.SubElement(resource, "{DAV:}collection")
+        for href in (() if relative else ("https://evil.invalid/" + NAME, self.server.base + "../" + NAME, self.server.base + "nested/" + NAME)):
             response = ET.SubElement(root, "{DAV:}response")
             ET.SubElement(response, "{DAV:}href").text = href
         self.send_content(207, ET.tostring(root))
@@ -133,6 +164,17 @@ class DAVHandler(http.server.BaseHTTPRequestHandler):
         self.server.files[name] = b"corrupted" if self.server.corrupt else content
         self.send_content(201)
 
+    def do_MKCOL(self):
+        self.server.requests.append(("MKCOL", self.path))
+        if not self.authorized():
+            return
+        name = urllib.parse.unquote(self.path).removeprefix(self.server.base).strip("/") + "/"
+        if name in getattr(self.server, "collections", set()):
+            self.send_error(405)
+            return
+        self.server.collections.add(name)
+        self.send_content(201)
+
     def do_MOVE(self):
         self.server.requests.append(("MOVE", self.path))
         if not self.authorized():
@@ -150,6 +192,7 @@ class DAVHandler(http.server.BaseHTTPRequestHandler):
             return
         name = urllib.parse.unquote(self.path).removeprefix(self.server.base)
         self.server.files.pop(name, None)
+        self.server.collections.discard(name.strip("/") + "/")
         self.send_content(204)
 
 
@@ -453,6 +496,136 @@ class StorageTests(unittest.TestCase):
             storage.delete_local(self.directory, NAME, "", "")
         self.assertTrue(original.exists())
 
+    def test_grouped_layout_keep_delete_and_no_flat_splicing(self):
+        grouped = self.directory / storage.group_name(NAME)
+        grouped.mkdir()
+        make_pair(grouped)
+        self.assertEqual(storage.local_member_path(self.directory, NAME, NAME), grouped / NAME)
+        self.assertEqual(len(storage.local_sets(self.directory)), 1)
+        storage.set_local_keep(self.directory, NAME, True)
+        self.assertTrue((grouped / ".keep").is_file())
+        with self.assertRaisesRegex(ValueError, "保护"):
+            storage.delete_local(self.directory, NAME, "", "")
+        (self.directory / (storage.members_for(NAME)[2] + ".keep")).touch()
+        storage.set_local_keep(self.directory, NAME, False)
+        self.assertFalse(storage.local_sets(self.directory)[0]["protected"])
+        (grouped / (NAME + ".sha256")).unlink()
+        self.assertFalse(storage.local_sets(self.directory)[0]["ready"])
+        self.assertEqual(storage.delete_local(self.directory, NAME, "", ""), 1)
+        self.assertFalse(grouped.exists())
+        self.assertTrue(self.archive.exists())
+
+    def test_group_directory_symlink_rejected(self):
+        grouped = self.directory / storage.group_name(NAME)
+        target = self.directory / "unrelated"
+        target.mkdir()
+        try:
+            grouped.symlink_to(target, target_is_directory=True)
+        except OSError:
+            self.skipTest("OS does not permit creating symlinks")
+        with self.assertRaisesRegex(ValueError, "链接"):
+            storage.set_local_keep(self.directory, NAME, True)
+        with self.assertRaisesRegex(ValueError, "链接"):
+            storage.delete_local(self.directory, NAME, "", "")
+
+    def test_git_replica_checks_keep_in_either_layout(self):
+        repo = self.directory / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        grouped = repo / storage.group_name(NAME)
+        grouped.mkdir()
+        for member in (NAME, NAME + ".sha256"):
+            (grouped / member).write_bytes((self.directory / member).read_bytes())
+        (grouped / ".keep").touch()
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture"], check=True)
+        commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        self.assertFalse(storage.git_replica(repo, commit, self.archive))
+
+    def test_empty_group_directory_does_not_hide_protected_legacy_backup(self):
+        (self.directory / storage.group_name(NAME)).mkdir()
+        storage.set_local_keep(self.directory, NAME, True)
+        self.assertEqual(storage.local_member_path(self.directory, NAME, NAME), self.archive)
+        self.assertTrue(storage.local_sets(self.directory)[0]['ready'])
+        storage.set_local_keep(self.directory, NAME, False)
+        self.assertFalse((self.directory / (NAME + '.keep')).exists())
+
+    def test_git_replica_does_not_splice_incomplete_layouts(self):
+        repo = self.directory / "repo"
+        repo.mkdir()
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "core.autocrlf", "false"], check=True)
+        grouped = repo / storage.group_name(NAME)
+        grouped.mkdir()
+        (repo / NAME).write_bytes(self.archive.read_bytes())
+        checksum = self.directory / (NAME + ".sha256")
+        (grouped / checksum.name).write_bytes(checksum.read_bytes())
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "mixed fixture"], check=True)
+        commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        self.assertFalse(storage.git_replica(repo, commit, self.archive))
+        self.assertTrue(storage.git_replica(repo, commit, checksum))
+        os.utime(self.archive, (time.time() - 120 * 86400,) * 2)
+        self.assertEqual(storage.prune_local(self.directory, 30, replica=lambda path: storage.git_replica(repo, commit, path)), [])
+        self.assertTrue(self.archive.exists())
+        (grouped / NAME).write_bytes(self.archive.read_bytes())
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "complete fixture"], check=True)
+        commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        self.assertTrue(storage.git_replica(repo, commit, self.archive))
+
+    def test_github_expiration_requires_verified_minimum_and_honors_protection(self):
+        signing = self.directory / "signing"
+        make_signing_fixture(signing)
+        local = self.directory / "local"
+        local.mkdir()
+        names = []
+        with patch.object(storage, "trusted_file", side_effect=lambda path, **kwargs: path.is_file()):
+            for days_old in (0, 40, 41, 42):
+                stamp = datetime.fromtimestamp(time.time() - days_old * 86400, timezone.utc).strftime("%Y%m%d-%H%M%S")
+                name = f"vw-{stamp}.tar.gz.age"
+                names.append(name)
+                group = self.directory / storage.group_name(name)
+                group.mkdir()
+                for member in (name, storage.members_for(name)[2]):
+                    storage.sign_backup(make_pair(group, member), signing)
+            self.assertEqual(storage.prune_github(self.directory, 30, local, signing), [])
+            storage.set_local_keep(self.directory, names[1], True)
+            queue = local / "pending" / "webdav"
+            queue.mkdir(parents=True)
+            (queue / names[2]).touch()
+            deleted = storage.prune_github(self.directory, 30, local, signing, pending=local / "pending", minimum=1)
+            self.assertEqual(len(deleted), 6)
+            self.assertFalse((self.directory / storage.group_name(names[3])).exists())
+            for name in names[:3]:
+                self.assertTrue(storage.local_member_path(self.directory, name, name).exists())
+
+    @unittest.skipUnless(os.name == "posix", "POSIX signing lock")
+    def test_trust_persists_only_verified_keys_and_is_idempotent(self):
+        local = self.directory / "local-signing"
+        old = self.directory / "old-signing"
+        make_signing_fixture(local)
+        make_signing_fixture(old)
+        original = (local / "allowed_signers").read_bytes()
+        candidate = (old / "backup.pub").read_text(encoding="ascii").strip()
+        with patch.object(storage, "trusted_file", side_effect=lambda path, **kwargs: path.is_file()):
+            storage.sign_backup(self.archive, old)
+            with self.assertRaises(ValueError):
+                storage.trust_signature_candidate(self.archive, local, (local / "backup.pub").read_text().strip())
+            self.assertEqual((local / "allowed_signers").read_bytes(), original)
+            storage.trust_signature_candidate(self.archive, local, candidate)
+            storage.verify_signature(self.archive, local)
+            updated = (local / "allowed_signers").read_bytes()
+            self.assertTrue(updated.startswith(original))
+            self.assertEqual(len(updated.splitlines()), 2)
+            storage.trust_signature_candidate(self.archive, local, candidate)
+            self.assertEqual((local / "allowed_signers").read_bytes(), updated)
+            (local / "allowed_signers").write_bytes(original)
+            with patch.object(storage.os, "replace", side_effect=OSError("write failure")):
+                with self.assertRaises(OSError):
+                    storage.trust_signature_candidate(self.archive, local, candidate)
+            self.assertEqual((local / "allowed_signers").read_bytes(), original)
+
 
 class WebDAVTests(unittest.TestCase):
     def setUp(self):
@@ -461,6 +634,7 @@ class WebDAVTests(unittest.TestCase):
         self.archive = make_pair(self.directory)
         self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DAVHandler)
         self.server.files = {}
+        self.server.collections = set()
         self.server.requests = []
         self.server.base = "/备份 files/vbm/"
         self.server.authorization = "Basic " + base64.b64encode("user:secret-value".encode()).decode()
@@ -479,6 +653,15 @@ class WebDAVTests(unittest.TestCase):
         self.thread.join()
         self.temporary.cleanup()
 
+    @staticmethod
+    def remote_key(name, member=None):
+        archive = storage.archive_leaf(name)
+        return storage.group_name(archive) + "/" + (member or archive)
+
+    @classmethod
+    def remote_keys(cls, name):
+        return {cls.remote_key(name, member) for member in storage.members_for(name)}
+
     def test_upload_list_download_and_idempotent_retry(self):
         self.assertTrue(self.client.path.endswith("/vbm/"))
         self.client.ensure_directory()
@@ -486,7 +669,9 @@ class WebDAVTests(unittest.TestCase):
         make_pair(self.directory, manifest)
         self.client.upload(self.archive)
         self.assertEqual(self.client.list_archives(), [NAME])
-        self.assertEqual(len(self.server.files), 4)
+        self.assertEqual(set(self.server.files), {
+            self.remote_key(NAME, member) for member in storage.members_for(NAME)[:4]
+        })
         requests_before = len([method for method, path in self.server.requests if method == "PUT"])
         self.client.upload(self.archive)
         self.assertEqual(len([method for method, path in self.server.requests if method == "PUT"]), requests_before)
@@ -495,7 +680,7 @@ class WebDAVTests(unittest.TestCase):
         self.assertEqual(result.read_bytes(), PAYLOAD)
         storage.verify_local(result)
         publication = [urllib.parse.unquote(path) for method, path in self.server.requests if method == "MOVE"]
-        self.assertTrue(publication[-1].startswith(self.server.base + NAME + ".sha256.upload-"))
+        self.assertTrue(publication[-1].startswith(self.server.base + storage.group_name(NAME) + "/" + NAME + ".sha256.upload-"))
 
     def test_upload_from_cli_and_private_configuration(self):
         config_path = self.directory / "webdav.json"
@@ -536,7 +721,7 @@ class WebDAVTests(unittest.TestCase):
         payload = b"encrypted manifest" * 400
         make_pair(self.directory, manifest, payload)
         for name in (manifest, checksum):
-            self.server.files[name] = (self.directory / name).read_bytes()
+            self.server.files[self.remote_key(NAME, name)] = (self.directory / name).read_bytes()
         self.assertEqual(self.client.list_archives(manifests=True), [manifest])
         self.assertEqual(self.client.list_archives(), [])
         destination = self.directory / "download"
@@ -546,15 +731,69 @@ class WebDAVTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.client.download_manifest(NAME, destination)
         self.assertEqual(result.read_bytes(), payload)
-        self.server.files[manifest] = b"broken"
+        self.server.files[self.remote_key(NAME, manifest)] = b"broken"
         with self.assertRaisesRegex(ValueError, "SHA256"):
             self.client.download_manifest(NAME, self.directory / "corrupt")
 
     def test_history_delete_removes_only_selected_group(self):
         for name in (*storage.members_for(NAME), *storage.members_for(ROLLBACK)):
-            self.server.files[name] = b"payload"
+            owner = NAME if name in storage.members_for(NAME) else ROLLBACK
+            self.server.files[self.remote_key(owner, name)] = b"payload"
         self.client.delete_remote(NAME)
-        self.assertEqual(set(self.server.files), set(storage.members_for(ROLLBACK)))
+        self.assertEqual(set(self.server.files), self.remote_keys(ROLLBACK))
+
+    def test_group_directory_removed_and_unknown_children_preserved(self):
+        self.client.upload(self.archive)
+        group = storage.group_name(NAME)
+        self.server.files[group + "/unrelated.txt"] = b"preserve"
+        self.client.delete_remote(NAME)
+        self.assertIn(group + "/unrelated.txt", self.server.files)
+        self.assertIn(group + "/", self.server.collections)
+        self.server.files.pop(group + "/unrelated.txt")
+        self.client.upload(self.archive)
+        self.client.delete_remote(NAME)
+        self.assertNotIn(group + "/", self.server.collections)
+
+    def test_empty_or_failed_collection_listing_cannot_delete_directory(self):
+        for payload in (
+            b'<d:multistatus xmlns:d="DAV:"/>',
+            ('<d:multistatus xmlns:d="DAV:"><d:response><d:href>' + self.server.base + storage.group_name(NAME) + '/</d:href><d:propstat><d:status>HTTP/1.1 404 Not Found</d:status><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response></d:multistatus>').encode(),
+        ):
+            with patch.object(self.client, "small_request", return_value=payload) as request:
+                self.client.remove_empty_group(storage.group_name(NAME))
+            self.assertEqual([call.args[0] for call in request.call_args_list], ["PROPFIND"])
+
+    def test_keep_unkeep_and_legacy_roundtrip(self):
+        self.client.upload(self.archive)
+        self.client.set_keep(NAME, True)
+        with self.assertRaisesRegex(ValueError, "保护"):
+            self.client.delete_remote(NAME)
+        self.client.set_keep(NAME, False)
+        self.client.delete_remote(NAME)
+        for member in (NAME, NAME + ".sha256"):
+            self.server.files[member] = (self.directory / member).read_bytes()
+        self.assertEqual(self.client.list_archives(), [NAME])
+        self.client.download(NAME, self.directory / "legacy")
+        self.client.set_keep(NAME, True)
+        self.assertIn(NAME + ".keep", self.server.files)
+        self.client.set_keep(NAME, False)
+        self.client.delete_remote(NAME)
+        self.assertFalse(self.server.files)
+
+    def test_legacy_upload_retry_preserves_layout_and_rejects_ambiguity(self):
+        self.server.files[NAME] = self.archive.read_bytes()
+        self.client.upload(self.archive)
+        self.assertEqual(set(self.server.files), {NAME, NAME + ".sha256"})
+        self.client.upload(self.archive)
+        self.assertEqual(self.client.list_archives(), [NAME])
+        self.server.files[self.remote_key(NAME)] = self.archive.read_bytes()
+        with self.assertRaisesRegex(ValueError, "两种布局"):
+            self.client.upload(self.archive)
+
+    def test_remote_members_must_match_parent_backup_id(self):
+        self.assertFalse(storage.remote_name_valid(storage.group_name(ROLLBACK) + "/" + NAME))
+        self.assertFalse(storage.remote_name_valid(storage.group_name(ROLLBACK) + "/" + NAME + ".keep"))
+        self.assertTrue(storage.remote_name_valid(storage.group_name(NAME) + "/" + NAME))
 
     def test_signed_sidecars_roundtrip(self):
         signature_name = NAME + ".sha256.sig"
@@ -563,20 +802,20 @@ class WebDAVTests(unittest.TestCase):
         restored = self.directory / "restore"
         self.client.download(NAME, restored)
         self.assertEqual((restored / signature_name).read_bytes(), b"signature-fixture")
-        self.server.files[NAME + ".keep"] = b"keep"
+        self.server.files[self.remote_key(NAME)[:-len(NAME)] + ".keep"] = b"keep"
         with self.assertRaisesRegex(ValueError, "保护"):
             self.client.delete_remote(NAME)
 
     def test_conflicting_remote_file_is_preserved(self):
-        self.server.files[NAME] = b"existing different data"
+        self.server.files[self.remote_key(NAME)] = b"existing different data"
         with self.assertRaisesRegex(ValueError, "同名"):
             self.client.upload(self.archive)
-        self.assertEqual(self.server.files[NAME], b"existing different data")
-        self.assertNotIn(NAME + ".sha256", self.server.files)
+        self.assertEqual(self.server.files[self.remote_key(NAME)], b"existing different data")
+        self.assertNotIn(self.remote_key(NAME, NAME + ".sha256"), self.server.files)
 
     def test_download_checksum_mismatch_removes_partial(self):
         self.client.upload(self.archive)
-        self.server.files[NAME] += b"corruption"
+        self.server.files[self.remote_key(NAME)] += b"corruption"
         destination = self.directory / "download"
         with self.assertRaisesRegex(ValueError, "不匹配"):
             self.client.download(NAME, destination)
@@ -586,7 +825,7 @@ class WebDAVTests(unittest.TestCase):
         self.client.upload(self.archive)
         with self.assertRaisesRegex(ValueError, "为空"):
             self.client.download(NAME, self.directory)
-        self.server.files[NAME + ".sha256"] = hashlib.sha256(PAYLOAD).hexdigest().encode() + b"  ../evil\n"
+        self.server.files[self.remote_key(NAME, NAME + ".sha256")] = hashlib.sha256(PAYLOAD).hexdigest().encode() + b"  ../evil\n"
         with self.assertRaisesRegex(ValueError, "原始文件名"):
             self.client.download(NAME, self.directory / "download")
 
@@ -634,22 +873,22 @@ class WebDAVTests(unittest.TestCase):
         self.prune_groups()
         for member in storage.members_for(expired):
             self.assertFalse((self.directory / member).exists())
-            self.assertNotIn(member, self.server.files)
+            self.assertNotIn(self.remote_key(expired, member), self.server.files)
         for member in storage.members_for(latest):
             self.assertTrue((self.directory / member).exists())
-            self.assertIn(member, self.server.files)
+            self.assertIn(self.remote_key(latest, member), self.server.files)
 
-    def test_local_orphan_expires_after_shorter_remote_retention(self):
+    def test_local_orphan_is_retained_without_proof_of_remote_deletion(self):
         expired = self.signed_group(45)
         self.signed_group()
         self.prune_groups(remote_days=30, local_days=60)
-        self.assertNotIn(expired, self.server.files)
+        self.assertNotIn(self.remote_key(expired), self.server.files)
         self.assertTrue((self.directory / expired).exists())
         future = time.time() + 365 * 86400
         with patch.object(storage.time, "time", return_value=future):
             self.signed_group()
             self.prune_groups(remote_days=30, local_days=60)
-        self.assertFalse((self.directory / expired).exists())
+        self.assertTrue((self.directory / expired).exists())
 
     def test_remote_orphan_expires_without_a_local_copy(self):
         expired = self.signed_group(120)
@@ -657,7 +896,7 @@ class WebDAVTests(unittest.TestCase):
             (self.directory / member).unlink()
         self.signed_group()
         self.prune_groups()
-        self.assertNotIn(expired, self.server.files)
+        self.assertNotIn(self.remote_key(expired), self.server.files)
 
     def test_retention_preserves_keep_pending_rollback_and_minimum(self):
         local_keep = self.signed_group(120)
@@ -666,13 +905,13 @@ class WebDAVTests(unittest.TestCase):
         rollback = self.signed_group(123, prefix="pre-restore")
         latest = self.signed_group()
         (self.directory / (local_keep + ".keep")).touch()
-        self.server.files[remote_keep + ".keep"] = b"keep"
+        self.server.files[self.remote_key(remote_keep)[:-len(remote_keep)] + ".keep"] = b"keep"
         queue = self.directory / "pending/webdav"
         queue.mkdir(parents=True)
         (queue / pending).touch()
         self.prune_groups()
         for name in (local_keep, remote_keep, pending, rollback, latest):
-            self.assertIn(name, self.server.files)
+            self.assertIn(self.remote_key(name), self.server.files)
             self.assertTrue((self.directory / name).exists())
         unprotected = self.signed_group(124)
         before = dict(self.server.files)
@@ -693,11 +932,11 @@ class WebDAVTests(unittest.TestCase):
                     Path(str(self.directory / member) + ".sha256.sig").unlink()
                     with patch.object(storage, "trusted_file", side_effect=lambda path, **kwargs: path.is_file()):
                         storage.sign_backup(self.directory / member, untrusted)
-                    self.server.files[member + ".sha256.sig"] = Path(str(self.directory / member) + ".sha256.sig").read_bytes()
+                    self.server.files[self.remote_key(latest, member + ".sha256.sig")] = Path(str(self.directory / member) + ".sha256.sig").read_bytes()
             elif scenario == "corrupt":
-                self.server.files[latest] += b"corrupt"
+                self.server.files[self.remote_key(latest)] += b"corrupt"
             elif scenario == "incomplete":
-                del self.server.files[latest + ".sha256.sig"]
+                del self.server.files[self.remote_key(latest, latest + ".sha256.sig")]
             before = dict(self.server.files)
             with patch.object(storage.time, "time", return_value=time.time() + (365 * 86400 if scenario == "stale" else 0)):
                 self.prune_groups()
@@ -707,13 +946,13 @@ class WebDAVTests(unittest.TestCase):
     def test_retention_disabled_only_prunes_local_with_matching_remote(self):
         expired = self.signed_group(120)
         self.prune_groups(remote_days=0)
-        self.assertIn(expired, self.server.files)
+        self.assertIn(self.remote_key(expired), self.server.files)
         self.assertFalse((self.directory / expired).exists())
 
     def test_retention_disabled_honors_remote_keep_on_any_group_member(self):
         expired = self.signed_group(120)
         manifest = storage.members_for(expired)[2]
-        self.server.files[manifest + ".keep"] = b"keep"
+        self.server.files[self.remote_key(expired, manifest) + ".keep"] = b"keep"
         self.prune_groups(remote_days=0)
         for member in storage.members_for(expired):
             self.assertTrue((self.directory / member).exists())

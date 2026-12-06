@@ -158,7 +158,7 @@ rm -f "$TMP/data/attachment.bin"
 grep -Fq 'single-file' "$TMP/oversize/state/last-result.env" || fail "oversize reason missing"
 [[ -z "$(find "$TMP/oversize/state/pending" -type f -print)" ]] || fail "oversize backup stayed in the retry queue"
 compgen -G "$TMP/oversize/state/rejected/github/vw-*.tar.gz.age" >/dev/null || fail "oversize backup was not recorded as rejected"
-compgen -G "$TMP/oversize/backups/vw-*.tar.gz.age" >/dev/null || fail "local ciphertext was not retained"
+compgen -G "$TMP/oversize/backups/vw-*/vw-*.tar.gz.age" >/dev/null || fail "local ciphertext was not retained"
 
 # 4. systemd age alerts run after the result and are sent once per 24 hours.
 write_config alerts 'BACKUP_TARGET=webdav'

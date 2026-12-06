@@ -1,4 +1,4 @@
-Vaultwarden Backup Manager v1.7.0
+Vaultwarden Backup Manager v1.7.1
 =======================================
 
 适用环境
@@ -38,8 +38,7 @@ Vaultwarden Backup Manager v1.7.0
 
 04 · 存储与保留
   [10] 历史备份文件管理（GitHub / 本地 / WebDAV）
-  [11] 查看 / 删除本地备份（本地）
-  [12] 配置 WebDAV 连接（WebDAV）
+    [12] 配置 WebDAV 连接（WebDAV）
   [13] 上传 / 补传 WebDAV 备份（WebDAV）
 
 05 · 自动化与安全

@@ -53,6 +53,9 @@ python3() {
       printf '%s\n' "$first_archive" "$second_archive"
       ;;
     remote-delete) printf '%s\n' "$3" >> "$TMP/deleted" ;;
+    local-list|local-path|local-keep|local-delete)
+      PYTHONUTF8=1 "$VW_TEST_REAL_PYTHON" "$ROOT/scripts/vw-storage.py" "${@:2}"
+      ;;
     *) return 1 ;;
   esac
 }
@@ -94,21 +97,21 @@ flock() { return "$lock_status"; }
   ! grep -Eq 'test-(signing|trusted-signers).*content' "$TMP/output" || exit 1
 )
 
-manage_backup_history <<< $'3\n2\nyes\n' > "$TMP/output"
+manage_backup_history <<< $'3\n2\n3\nyes\n' > "$TMP/output"
 [[ "$(cat "$TMP/deleted")" == "$second_archive" ]]
 grep -Fxq "  1) $first_archive" "$TMP/output"
 grep -Fxq "  2) $second_archive" "$TMP/output"
-grep -Fxq '输入要删除的备份组编号（0 返回）' "$TMP/prompts"
+grep -Fxq '输入备份组编号（0 返回）' "$TMP/prompts"
 grep -Fq "删除 $second_archive 及其配套文件" "$TMP/prompts"
 
 manage_backup_history <<< $'3\n0' >/dev/null
 manage_backup_history <<< $'3\n' >/dev/null
-manage_backup_history <<< $'3\n1\nno' >/dev/null
+manage_backup_history <<< $'3\n1\n3\nno' >/dev/null
 manage_backup_history <<< $'3\n3\n0' >/dev/null 2>&1
 [[ "$(cat "$TMP/deleted")" == "$second_archive" ]]
 
 lock_status=1
-if manage_backup_history <<< $'3\n1\nyes' >/dev/null 2>&1; then
+if manage_backup_history <<< $'3\n1\n3\nyes' >/dev/null 2>&1; then
   echo 'FAIL: allowed WebDAV deletion during backup' >&2
   exit 1
 fi
@@ -178,11 +181,14 @@ for rehearsal_status in 0 1; do
 done
 
 dispatch=$(sed -n '/^main_menu() {/,/^}/p' "$ROOT/scripts/vw-manager.sh")
-handlers=(configure_wizard manual_backup_menu check_configuration show_logs verify_github_backup view_deployment_manifest performance_monitor restore_from_github restore_rehearsal manage_backup_history manage_local_backups configure_webdav upload_local_webdav install_systemd_timer systemd_timer_status pause_systemd_timer resume_systemd_timer configure_notifications preupgrade_backup generate_diagnostics configure_backup_policy update_installed_scripts check_for_project_updates uninstall_manager)
+handlers=(configure_wizard manual_backup_menu check_configuration show_logs verify_github_backup view_deployment_manifest performance_monitor restore_from_github restore_rehearsal manage_backup_history reserved configure_webdav upload_local_webdav install_systemd_timer systemd_timer_status pause_systemd_timer resume_systemd_timer configure_notifications preupgrade_backup generate_diagnostics configure_backup_policy update_installed_scripts check_for_project_updates uninstall_manager)
 for index in "${!handlers[@]}"; do
+  [[ "${handlers[$index]}" != reserved ]] || continue
   number=$((index + 1))
   if ((number < 10)); then number="$number|0$number"; fi
   grep -Fq "      $number) ${handlers[$index]}" <<< "$dispatch"
 done
+! grep -Fq '[11]' "$TMP/output"
+! grep -Eq '^[[:space:]]+11\)' <<< "$dispatch"
 
 echo 'PASS: WebDAV deletes by group index and rehearsal pauses once before clearing the result'

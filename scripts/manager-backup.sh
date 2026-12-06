@@ -70,20 +70,29 @@ manage_backup_history() {
       ;;
     2) manage_local_backups ;;
     3) (
-      local remote_archives SELECTED_NAME selection_result=0
+      local remote_archives SELECTED_NAME selection_result=0 remote_action
       remote_archives=$(python3 "$STORAGE_TOOL" list) || return 1
       [[ -n "$remote_archives" ]] || { info "WebDAV vbm 目录中没有备份。"; pause; return 0; }
       echo "WebDAV vbm 目录中的备份："
-      choose_backup_name <(printf '%s\n' "$remote_archives") "输入要删除的备份组编号（0 返回）" || selection_result=$?
+      choose_backup_name <(printf '%s\n' "$remote_archives") "输入备份组编号（0 返回）" || selection_result=$?
       [[ "$selection_result" == 2 ]] && return 0
       [[ "$selection_result" == 0 ]] || return 1
-      confirm_yes_upper "确认从 WebDAV vbm 目录删除 $SELECTED_NAME 及其配套文件？" || return 0
+      read_choice remote_action "WebDAV 操作（1 永久保留 / 2 取消永久保留 / 3 删除 / 0 返回）" "3" 1 2 3 || return 0
+      if [[ "$remote_action" == 3 ]]; then
+        confirm_yes_upper "确认从 WebDAV vbm 目录删除 $SELECTED_NAME 及其配套文件？" || return 0
+      else
+        confirm_yes_upper "确认对 WebDAV 备份 $SELECTED_NAME 执行$([[ "$remote_action" == 1 ]] && echo 永久保留 || echo 取消永久保留)？" || return 0
+      fi
       mkdir -p "$(dirname -- "$BACKUP_LOCK_FILE")" || return 1
       exec 8>"$BACKUP_LOCK_FILE" || return 1
       flock -n 8 || { err "另一个备份、恢复或清理操作正在运行。"; return 1; }
-      python3 "$STORAGE_TOOL" remote-delete "$SELECTED_NAME" || return 1
+      if [[ "$remote_action" == 3 ]]; then
+        python3 "$STORAGE_TOOL" remote-delete "$SELECTED_NAME" || return 1
+      else
+        python3 "$STORAGE_TOOL" remote-keep "$SELECTED_NAME" "$([[ "$remote_action" == 1 ]] && echo protect || echo unprotect)" || return 1
+      fi
       exec 8>&-
-      ok "WebDAV 备份组已删除。"
+      ok "WebDAV 备份组操作已完成。"
       pause
       ) ;;
     *) err "来源无效。"; return 1 ;;
@@ -109,13 +118,24 @@ manage_local_backups() (
     IFS=$'\t' read -r name bytes count kind protection state <<< "${rows[$index]}"
     printf '  %d) %s\n     %s | %s | %s 个文件 | %s | %s\n' "$((index + 1))" "$name" "$kind" "$(vw_format_bytes "$bytes")" "$count" "$protection" "$state"
   done
-  echo "删除范围为所选本地密文、SHA256 和配套部署清单。"
+  echo "操作：1 永久保留；2 取消永久保留；3 删除备份组；0 返回。"
+  local action
+  read_choice action "请选择操作（0 返回）" "3" 1 2 3 || return 0
   while :; do
-    read_validated choice "输入要删除的备份组编号（0 返回）" "0" input_decimal_range "编号无效，请重新输入。" 1 "${#rows[@]}" || return 0
+    read_validated choice "输入备份组编号（0 返回）" "0" input_decimal_range "编号无效，请重新输入。" 1 "${#rows[@]}" || return 0
     IFS=$'\t' read -r name bytes count kind protection state <<< "${rows[$((10#$choice - 1))]}"
-    [[ "$protection" != 已保护 ]] && break
+    [[ "$action" != 3 || "$protection" != 已保护 ]] && break
     err "备份已被 .keep 保护，请选择其他备份，或输入 0 返回。"
   done
+  case "$action" in
+    1|2)
+      confirm_yes_upper "确认$([[ "$action" == 1 ]] && echo 设置 || echo 取消) $name 的永久保留？" || return 0
+      python3 "$STORAGE_TOOL" local-keep "$BACKUP_DIR" "$name" "$([[ "$action" == 1 ]] && echo protect || echo unprotect)" || return 1
+      ok "本地备份保留设置已更新。"
+      pause
+      return 0
+      ;;
+  esac
   warn "将删除本地备份 $name，共 $(vw_format_bytes "$bytes")。"
   confirm_yes_upper "确认删除这组本地备份？" || return 0
   python3 "$STORAGE_TOOL" local-delete "$BACKUP_DIR" "$name" --data-dir "$DATA_DIR" --repo-dir "${REPO_DIR:-}" || return 1
@@ -191,8 +211,8 @@ upload_local_webdav() (
 manage_history() (
   set -Eeuo pipefail
   load_config || return 1
-  local temp repo_tmp choice action file base manifest marker_content
-  local -a files=()
+  local temp repo_tmp choice action file bytes count kind protection state local_archive
+  local -a rows=()
   mkdir -p "$(dirname -- "$BACKUP_LOCK_FILE")" || return 1
   exec 8>"$BACKUP_LOCK_FILE" || return 1
   if ! flock -n 8; then err "备份/恢复正在运行，暂时不能管理历史记录。"; return 1; fi
@@ -204,48 +224,41 @@ manage_history() (
   git clone --quiet --branch "$GITHUB_BRANCH" "$GITHUB_REPO" "$repo_tmp" || { err "克隆备份仓库失败。"; return 1; }
   git -C "$repo_tmp" config user.name "Vaultwarden Backup Manager"
   git -C "$repo_tmp" config user.email "vaultwarden-backup@localhost"
-  mapfile -t files < <(find "$repo_tmp" -maxdepth 1 -type f -name 'vw-*.tar.gz.age' -printf '%f\n' | sort -r)
-  ((${#files[@]} > 0)) || { warn "仓库当前分支没有发现加密数据备份。"; pause; return 0; }
+  python3 "$STORAGE_TOOL" local-list "$repo_tmp" > "$temp/inventory.tsv" || return 1
+  mapfile -t rows < "$temp/inventory.tsv"
+  ((${#rows[@]} > 0)) || { warn "仓库当前分支没有发现加密数据备份。"; pause; return 0; }
   echo "GitHub 当前分支中的数据备份："
-  local i size status
-  for i in "${!files[@]}"; do
-    file="${files[$i]}"; size=$(stat -c '%s' "$repo_tmp/$file" 2>/dev/null || echo 0)
-    if [[ -e "$repo_tmp/$file.keep" ]]; then status="永久保留"; else status="按保留天数清理"; fi
-    printf '  %2d) %-42s %-24s %s\n' "$((i+1))" "$file" "$status" "$(vw_format_bytes "$size")"
+  local index
+  for index in "${!rows[@]}"; do
+    IFS=$'\t' read -r file bytes count kind protection state <<< "${rows[$index]}"
+    printf '  %2d) %s | %s | %s | %s\n' "$((index+1))" "$file" "$protection" "$state" "$(vw_format_bytes "$bytes")"
   done
   echo
   echo "操作：1 永久保留；2 取消永久保留；3 从当前分支删除；0 返回。"
   read_choice action "请选择操作（0 返回）" "0" 1 2 3 || return 0
   while :; do
-    read_validated choice "输入备份编号（0 返回）" "0" input_decimal_range "编号无效，请重新输入。" 1 "${#files[@]}" || return 0
-    file="${files[$((10#$choice-1))]}"
-    if [[ "$action" == 3 && ( -e "$repo_tmp/$file.keep" || -L "$repo_tmp/$file.keep" || -e "$repo_tmp/${file%.tar.gz.age}.manifest.json.age.keep" || -L "$repo_tmp/${file%.tar.gz.age}.manifest.json.age.keep" ) ]]; then
+    read_validated choice "输入备份编号（0 返回）" "0" input_decimal_range "编号无效，请重新输入。" 1 "${#rows[@]}" || return 0
+    IFS=$'\t' read -r file bytes count kind protection state <<< "${rows[$((10#$choice-1))]}"
+    if [[ "$action" == 3 && "$protection" == 已保护 ]]; then
       err "该备份组已标记为永久保留，请先取消保护，或选择其他备份。"
       continue
     fi
     break
   done
-  base="${file%.tar.gz.age}"
-  manifest="${base}.manifest.json.age"
   case "$action" in
     1)
-      if [[ -e "$repo_tmp/$file.keep" ]]; then warn "该备份已经标记为永久保留。"; pause; return 0; fi
-      marker_content="Protected by Vaultwarden Backup Manager on $(date '+%F %T %Z'). This marker keeps this backup in the current Git branch and local retention cleanup."
-      printf '%s\n' "$marker_content" > "$repo_tmp/$file.keep"
-      if [[ -f "$repo_tmp/$manifest" ]]; then printf '%s\n' "$marker_content" > "$repo_tmp/$manifest.keep"; fi
       confirm_yes_upper "确认将 $file 标记为永久保留？自动过期清理会跳过此备份。" || { warn "已取消。"; return 0; }
+      python3 "$STORAGE_TOOL" local-keep "$repo_tmp" "$file" protect || return 1
       ;;
     2)
-      if [[ ! -e "$repo_tmp/$file.keep" ]]; then warn "该备份没有永久保留标记。"; pause; return 0; fi
       confirm_yes_upper "确认取消 $file 的永久保留？超过 RETENTION_DAYS 后可能被自动清理。" || { warn "已取消。"; return 0; }
-      rm -f -- "$repo_tmp/$file.keep" "$repo_tmp/$manifest.keep"
+      python3 "$STORAGE_TOOL" local-keep "$repo_tmp" "$file" unprotect || return 1
       ;;
     3)
-      if [[ -e "$repo_tmp/$file.keep" || -L "$repo_tmp/$file.keep" || -e "$repo_tmp/$manifest.keep" || -L "$repo_tmp/$manifest.keep" ]]; then err "该备份组已标记为永久保留。请先取消保护。"; return 1; fi
       echo "将从 GitHub 当前分支删除：$file、校验文件及配套部署清单。"
       echo "注意：Git 历史提交中的旧对象仍可能保留这些数据。"
       confirm_yes_upper "确认删除这个备份？此操作会移除当前分支可见文件。" || { warn "已取消。"; return 0; }
-      rm -f -- "$repo_tmp/$file" "$repo_tmp/$file.sha256" "$repo_tmp/$file.sha256.sig" "$repo_tmp/$manifest" "$repo_tmp/$manifest.sha256" "$repo_tmp/$manifest.sha256.sig" || return 1
+      python3 "$STORAGE_TOOL" local-delete "$repo_tmp" "$file" --data-dir '' --repo-dir '' || return 1
       ;;
   esac
   git -C "$repo_tmp" add -A || return 1
@@ -254,17 +267,12 @@ manage_history() (
   fi
   git -C "$repo_tmp" commit -m "Manage backup retention: ${file}" || return 1
   git -C "$repo_tmp" push origin "$GITHUB_BRANCH" || { err "GitHub 推送失败，本地副本未改动。"; return 1; }
-  case "$action" in
-    1)
-      mkdir -p "$BACKUP_DIR"; chmod 700 "$BACKUP_DIR"
-      [[ -f "$BACKUP_DIR/$file" ]] && cp -p "$repo_tmp/$file.keep" "$BACKUP_DIR/$file.keep"
-      [[ -f "$BACKUP_DIR/$manifest" && -f "$repo_tmp/$manifest.keep" ]] && cp -p "$repo_tmp/$manifest.keep" "$BACKUP_DIR/$manifest.keep"
-      ok "已设置永久保留标记。自动保留策略会跳过对应备份及部署清单。" ;;
-    2)
-      rm -f -- "$BACKUP_DIR/$file.keep" "$BACKUP_DIR/$manifest.keep"
-      ok "已取消永久保留标记。超过保留期限后可被自动清理。" ;;
-    3)
-      ok "已从 GitHub 当前分支删除备份。本地副本保留，可通过 [11] 单独管理。" ;;
-  esac
+  if [[ "$action" != 3 && -d "$BACKUP_DIR" ]]; then
+    local_archive=$(python3 "$STORAGE_TOOL" local-path "$BACKUP_DIR" "$file") || return 1
+    if [[ -f "$local_archive" ]]; then
+      python3 "$STORAGE_TOOL" local-keep "$BACKUP_DIR" "$file" "$([[ "$action" == 1 ]] && echo protect || echo unprotect)" || return 1
+    fi
+  fi
+  ok "GitHub 备份组操作已完成；本地副本可在 [10] 的本地来源中管理。"
   pause
 )

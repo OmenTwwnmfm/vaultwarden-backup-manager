@@ -61,16 +61,20 @@ python3() {
     if [[ "$candidate" == valid-key || "$candidate" == 'vbm-backup ssh-ed25519 AAAATEST' ]]; then printf 'SHA256:trusted-fingerprint\n'; return 0; fi
     return 1
   fi
+  if [[ "$4" == trust-signature-candidate ]]; then cat > "$TMP/trusted-key"; return "${fixture_trust_status:-0}"; fi
   return 1
 }
 status=0
 accept_backup_signature fixture <<< $'invalid-key\nvalid-key\nyes' > "$TMP/output" 2>&1 || status=$?
 [[ "$status" == 0 && "$VW_TRUSTED_SIGNER" == valid-key ]] || fail 'valid candidate signer was not accepted for this operation'
 grep -Fq 'SHA256:trusted-fingerprint' "$TMP/output" || fail 'candidate fingerprint was not shown for out-of-band confirmation'
-grep -Fq '不会保存或追加 allowed_signers' "$TMP/output" || fail 'candidate trust was not described as one-shot'
+grep -Fq '加入 allowed_signers' "$TMP/output" || fail 'candidate trust was not described as persistent'
+[[ "$(cat "$TMP/trusted-key")" == valid-key ]] || fail 'confirmed candidate was not persisted'
+rm "$TMP/trusted-key"
 status=0
 accept_backup_signature fixture <<< $'valid-key\nno\n0' > "$TMP/output" 2>&1 || status=$?
 [[ "$status" == 2 && -z "$VW_TRUSTED_SIGNER" ]] || fail 'declining signer trust did not return to candidate entry and allow cancellation'
+[[ ! -e "$TMP/trusted-key" ]] || fail 'declined candidate was persisted'
 status=0
 accept_backup_signature fixture <<< 0 > "$TMP/output" 2>&1 || status=$?
 [[ "$status" == 2 && -z "$VW_TRUSTED_SIGNER" ]] || fail 'candidate signer 0 did not cancel without trusting it'
@@ -80,8 +84,11 @@ accept_backup_signature fixture <<< $'valid-key\n0' > "$TMP/output" 2>&1 || stat
 status=0
 fixture_signature_status=1 accept_backup_signature fixture <<< $'valid-key\nyes' > "$TMP/output" 2>&1 || status=$?
 [[ "$status" == 1 && -z "$VW_TRUSTED_SIGNER" && "$ALLOW_UNSIGNED" == 0 ]] || fail 'damaged signature allowed temporary trust or an unsigned override'
+status=0
+fixture_trust_status=1 accept_backup_signature fixture <<< $'valid-key\nyes' > "$TMP/output" 2>&1 || status=$?
+[[ "$status" == 1 && -z "$VW_TRUSTED_SIGNER" ]] || fail 'trust write failure was ignored'
 unset -f python3
-echo 'PASS: candidate allowed_signers key is verified, fingerprint-confirmed, one-shot and never persisted'
+echo 'PASS: candidate signer is persisted only after verification and confirmation; write failure stops the operation'
 
 run_backup_now() { printf '%s\n' "$1" >> "$TMP/calls"; }
 manual_backup_menu <<< $'wrong\nwebdav' > "$TMP/output" 2>&1

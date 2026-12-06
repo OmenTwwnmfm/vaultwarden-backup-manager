@@ -30,6 +30,16 @@ printf 'age-encryption.org/v1\ntest ciphertext' > "$BACKUP_DIR/$name"
 (cd "$BACKUP_DIR" && sha256sum "$name" > "$name.sha256")
 select_source_archive local-fixed "$TMP/select" <<< '1'
 [[ "$SELECTED_ARCHIVE" == "$BACKUP_DIR/$name" ]]
+mkdir "$BACKUP_DIR/${name%.tar.gz.age}"
+mv "$BACKUP_DIR/$name" "$BACKUP_DIR/$name.sha256" "$BACKUP_DIR/${name%.tar.gz.age}/"
+select_source_archive local-fixed "$TMP/select" <<< '1'
+[[ "$SELECTED_ARCHIVE" == "$BACKUP_DIR/${name%.tar.gz.age}/$name" ]]
+manifest="${name%.tar.gz.age}.manifest.json.age"
+printf 'age-encryption.org/v1\nmanifest' > "$BACKUP_DIR/${name%.tar.gz.age}/$manifest"
+(cd "$BACKUP_DIR/${name%.tar.gz.age}" && sha256sum "$manifest" > "$manifest.sha256")
+select_source_archive local-fixed "$TMP/select" manifest <<< '1'
+[[ "$SELECTED_ARCHIVE" == "$BACKUP_DIR/${name%.tar.gz.age}/$manifest" ]]
+select_source_archive local-fixed "$TMP/select" <<< '1'
 printf 'payload changed' >> "$SELECTED_ARCHIVE"
 if select_source_archive local-fixed "$TMP/select" <<< '1'; then
   echo 'FAIL: selection accepted changed ciphertext' >&2
