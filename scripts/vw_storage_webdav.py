@@ -117,8 +117,11 @@ class WebDAV:
     def list_members(self):
         return set(self.directory_members())
 
-    def directory_members(self, *, temporary=False):
-        body = b'<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getlastmodified/></d:prop></d:propfind>'
+    def directory_members(self, *, temporary=False, include_size=False):
+        properties = b"<d:resourcetype/><d:getlastmodified/>"
+        if include_size:
+            properties += b"<d:getcontentlength/>"
+        body = b'<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop>' + properties + b"</d:prop></d:propfind>"
         content = self.small_request("PROPFIND", body=body, headers={"Depth": "1", "Content-Type": "application/xml"}, limit=8 * 1024 * 1024)
         names = {}
         base_path = urllib.parse.unquote(self.path)
@@ -142,12 +145,17 @@ class WebDAV:
                 name = prefix + path[len(request_base):].strip("/")
                 resource_type = None
                 modified = None
+                size = None
                 for propstat in entry.findall("{DAV:}propstat"):
                     status_text = propstat.findtext("{DAV:}status", "")
                     resource = propstat.find("{DAV:}prop/{DAV:}resourcetype")
                     if " 200 " in status_text and resource is not None:
                         resource_type = resource
-                        modified = propstat.findtext("{DAV:}prop/{DAV:}getlastmodified")
+                        properties = propstat.find("{DAV:}prop")
+                        modified = properties.findtext("{DAV:}getlastmodified")
+                        raw_size = properties.findtext("{DAV:}getcontentlength")
+                        if raw_size is not None and raw_size.isdecimal():
+                            size = int(raw_size)
                         break
                 if resource_type is not None and resource_type.find("{DAV:}collection") is not None:
                     if name and "/" not in name and remote_name_valid(name):
@@ -161,7 +169,7 @@ class WebDAV:
                         continue
                 elif not remote_name_valid(name):
                     continue
-                names[name] = modified
+                names[name] = (modified, size) if include_size else modified
 
         collect(content)
         for collection in collections:
@@ -202,6 +210,52 @@ class WebDAV:
                 continue
             matches.add(canonical)
         return sorted(matches, key=lambda name: re.search(r"\d{8}-\d{6}", name)[0], reverse=True)
+
+    def list_details(self):
+        details = self.directory_members(include_size=True)
+        names = set(details)
+        candidates = {}
+        for remote_name in names:
+            raw_leaf = remote_name.rsplit("/", 1)[-1]
+            if raw_leaf.endswith(".keep"):
+                continue
+            leaf = member_leaf(raw_leaf)
+            if leaf.endswith(".manifest.json.age"):
+                archive = leaf.removesuffix(".manifest.json.age") + ".tar.gz.age"
+            elif leaf.endswith(".tar.gz.age"):
+                archive = leaf
+            else:
+                continue
+            try:
+                canonical = archive_leaf(archive)
+            except ValueError:
+                continue
+            group = remote_name.rpartition("/")[0]
+            if group and group != group_name(canonical):
+                continue
+            candidates.setdefault(canonical, set()).add(group)
+
+        rows = []
+        for canonical in sorted(candidates, key=lambda value: re.search(r"\d{8}-\d{6}", value)[0], reverse=True):
+            group = group_name(canonical)
+            grouped_archive = group + "/" + canonical
+            if grouped_archive in names:
+                remote_archive = grouped_archive
+            elif canonical in names:
+                remote_archive = canonical
+            elif group in candidates[canonical] or any(name.startswith(group + "/") for name in names):
+                remote_archive = grouped_archive
+            else:
+                remote_archive = canonical
+            members = remote_members_for(remote_archive)
+            present = [member for member in members if member in details]
+            sizes = [details[member][1] for member in present]
+            total_size = "?" if any(size is None for size in sizes) else str(sum(sizes))
+            protection = "已保护" if any(marker in names for marker in remote_keep_names(remote_archive)) else "可删除"
+            state = "可校验" if all(member in details for member in members[:2]) else "配套缺失"
+            kind = "恢复前快照" if canonical.startswith("pre-restore-") else "常规备份"
+            rows.append((canonical, total_size, len(present), kind, protection, state))
+        return rows
 
     def verify_retention_group(self, name, names, signing_directory):
         remote_archive = resolve_remote_archive(names, name)

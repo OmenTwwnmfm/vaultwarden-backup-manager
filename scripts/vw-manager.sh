@@ -6,6 +6,7 @@ umask 077
 unset VW_CONFIG_FILE VW_LOG_FILE VW_LOCK_FILE VW_STATE_DIR VW_COMMON_LIB VW_MANIFEST_TOOL VW_ARCHIVE_CHECK_TOOL VW_MIN_FREE_MB VW_PERF_FILE VW_PERF_LOCK_FILE VW_DIAG_REPORT_DIR VW_WEBDAV_CONFIG_FILE
 
 VERSION="1.7.2"
+VERSION_UPDATED_AT="2026/12/07 21:56"
 # shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
 CONFIG_FILE="/etc/vaultwarden-backup.conf"
 # shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
@@ -80,13 +81,13 @@ unset manager_module
 render_main_menu() {
   local timer_status
   timer_status=$(systemctl show vw-backup.timer -p LoadState -p ActiveState 2>/dev/null) || timer_status=""
-  python3 - "$VERSION" "${BACKUP_TARGET:-}" "$BACKUP_RESULT_FILE" "$timer_status" "${SYSTEMD_TIME:-}" <<'PYMENU'
+  python3 - "$VERSION" "$VERSION_UPDATED_AT" "${BACKUP_TARGET:-}" "$BACKUP_RESULT_FILE" "$timer_status" "${SYSTEMD_TIME:-}" <<'PYMENU'
 from pathlib import Path
 import shlex
 import sys
 import unicodedata
 
-version, target, result_path, timer_status, schedule = sys.argv[1:]
+version, updated_at, target, result_path, timer_status, schedule = sys.argv[1:]
 targets = {"github": "GitHub", "webdav": "WebDAV", "both": "GitHub + WebDAV"}
 result = {}
 try:
@@ -148,8 +149,9 @@ def sep():
 
 print("╭" + "─" * W + "╮")
 row("Vaultwarden Backup Manager", "center")
-row(f"v{version} · 1Panel / Docker Compose / Docker · Ubuntu / Debian", "center")
+row("1Panel / Docker Compose / Docker · Ubuntu / Debian", "center")
 row("Powered by OmenTwwnmfm", "center")
+row(f"v{version} 更新于{updated_at}", "center")
 row()
 row("1Panel / Compose 负责应用、Docker、HTTPS；本工具负责数据保护与恢复。", "center")
 row("自动备份使用 systemd timer，不依赖 1Panel 计划任务或 cron。", "center")

@@ -9,7 +9,7 @@ source "$ROOT/scripts/manager-ui.sh"
 vw_perf_user_wait_begin() { return 0; }
 vw_perf_user_wait_end() { return 0; }
 
-sed -n '/^show_backup_locations() {/,/^}/p; /^choose_backup_name() {/,/^}/p; /^manage_backup_history() {/,/^}/p; /^manage_history() (/,/^)/p; /^render_main_menu() {/,/^}/p; /^main_menu() {/,/^}/p' "$ROOT/scripts/vw-manager.sh" "$ROOT"/scripts/manager-*.sh > "$TMP/functions.sh"
+sed -n '/^show_backup_locations() {/,/^}/p; /^choose_backup_name() {/,/^}/p; /^print_history_actions() {/,/^}/p; /^read_history_action() {/,/^}/p; /^read_history_index() {/,/^}/p; /^confirm_history_action() {/,/^}/p; /^print_history_entry() {/,/^}/p; /^manage_backup_history() {/,/^}/p; /^manage_local_backups() (/,/^)/p; /^manage_history() (/,/^)/p; /^render_main_menu() {/,/^}/p; /^main_menu() {/,/^}/p' "$ROOT/scripts/vw-manager.sh" "$ROOT"/scripts/manager-*.sh > "$TMP/functions.sh"
 source "$TMP/functions.sh"
 
 STORAGE_TOOL=mock-storage-tool
@@ -23,6 +23,7 @@ lock_status=0
 load_config() { return 0; }
 info() { printf '%s\n' "$*"; }
 err() { printf '%s\n' "$*" >&2; }
+warn() { printf '%s\n' "$*" >&2; }
 ok() { printf '%s\n' "$*"; }
 read_default() {
   local prompt="$1" default="$2" value
@@ -35,6 +36,13 @@ confirm_yes_upper() {
   printf '%s\n' "$1" >> "$TMP/prompts"
   read -r answer || return 1
   [[ "${answer,,}" == yes ]]
+}
+assert_history_prompt_order() {
+  local action_line index_line confirm_line expected_confirmation="$1"
+  action_line=$(grep -nFx '请选择操作（0 返回）' "$TMP/prompts" | tail -1 | cut -d: -f1)
+  index_line=$(grep -nFx '输入备份编号（0 返回）' "$TMP/prompts" | tail -1 | cut -d: -f1)
+  confirm_line=$(grep -nFx "$expected_confirmation" "$TMP/prompts" | tail -1 | cut -d: -f1)
+  [[ -n "$action_line" && -n "$index_line" && -n "$confirm_line" && "$action_line" -lt "$index_line" && "$index_line" -lt "$confirm_line" ]]
 }
 pause() {
   printf 'pause\n' >> "$TMP/events"
@@ -52,7 +60,13 @@ python3() {
       ((list_status == 0)) || return "$list_status"
       printf '%s\n' "$first_archive" "$second_archive"
       ;;
+    list-details)
+      ((list_status == 0)) || return "$list_status"
+      printf '%s\t1024\t6\t常规备份\t已保护\t可校验\n' "$first_archive"
+      printf '%s\t2048\t6\t常规备份\t可删除\t可校验\n' "$second_archive"
+      ;;
     remote-delete) printf '%s\n' "$3" >> "$TMP/deleted" ;;
+    remote-keep) printf '%s %s\n' "$3" "$4" >> "$TMP/kept" ;;
     local-list|local-path|local-keep|local-delete)
       PYTHONUTF8=1 "$VW_TEST_REAL_PYTHON" "$ROOT/scripts/vw-storage.py" "${@:2}"
       ;;
@@ -97,25 +111,62 @@ flock() { return "$lock_status"; }
   ! grep -Eq 'test-(signing|trusted-signers).*content' "$TMP/output" || exit 1
 )
 
-manage_backup_history <<< $'3\n2\n3\nyes\n' > "$TMP/output"
-[[ "$(cat "$TMP/deleted")" == "$second_archive" ]]
-grep -Fxq "  1) $first_archive" "$TMP/output"
-grep -Fxq "  2) $second_archive" "$TMP/output"
-grep -Fxq '输入备份组编号（0 返回）' "$TMP/prompts"
-grep -Fq "删除 $second_archive 及其配套文件" "$TMP/prompts"
+vw_format_bytes() { printf '%s bytes' "$1"; }
+print_history_entry 1 unknown.age 可删除 可校验 '?' > "$TMP/output"
+grep -Fq 'unknown.age | 可删除 | 可校验 | 大小未知' "$TMP/output"
+: > "$TMP/prompts"
+manage_backup_history <<< $'3\n3\n2\nyes\n' > "$TMP/output"
+[[ "$(tail -1 "$TMP/deleted")" == "$second_archive" ]]
+grep -Fq "  1) $first_archive | 已保护 | 可校验 | 1024 bytes" "$TMP/output"
+grep -Fq "  2) $second_archive | 可删除 | 可校验 | 2048 bytes" "$TMP/output"
+grep -Fxq '请选择操作（0 返回）' "$TMP/prompts"
+grep -Fxq '输入备份编号（0 返回）' "$TMP/prompts"
+grep -Fq "将从 WebDAV vbm 目录删除备份组 $second_archive 及其配套文件" "$TMP/output"
+assert_history_prompt_order "确认删除备份组 $second_archive？"
 
 manage_backup_history <<< $'3\n0' >/dev/null
 manage_backup_history <<< $'3\n' >/dev/null
-manage_backup_history <<< $'3\n1\n3\nno' >/dev/null
-manage_backup_history <<< $'3\n3\n0' >/dev/null 2>&1
-[[ "$(cat "$TMP/deleted")" == "$second_archive" ]]
+manage_backup_history <<< $'3\n3\n2\nno' >/dev/null
+manage_backup_history <<< $'3\n3\n2\nno' > "$TMP/output" 2>&1
+grep -Fq '已取消。' "$TMP/output"
+manage_backup_history <<< $'3\n3\n1\n2\nyes' > "$TMP/output" 2>&1
+grep -Fq '该备份组已标记为永久保留' "$TMP/output"
+manage_backup_history <<< $'3\n1\n2\nyes' >/dev/null
+manage_backup_history <<< $'3\n2\n2\nyes' >/dev/null
+[[ "$(tail -1 "$TMP/kept")" == "$second_archive unprotect" ]]
+manage_backup_history <<< $'3\nx\n3\n9\n2\nyes' >/dev/null 2>&1
+[[ "$(tail -1 "$TMP/deleted")" == "$second_archive" ]]
+
+BACKUP_DIR="$TMP/local-backups"
+REPO_DIR="$TMP/local-repository"
+DATA_DIR="$TMP/data"
+mkdir -p "$BACKUP_DIR" "$REPO_DIR" "$DATA_DIR"
+printf 'local archive' > "$BACKUP_DIR/$first_archive"
+printf 'local checksum' > "$BACKUP_DIR/$first_archive.sha256"
+mktemp() { command mktemp -d "$TMP/local.XXXXXX"; }
+: > "$TMP/prompts"
+manage_backup_history <<< $'2\n1\n1\nyes' > "$TMP/output"
+grep -Fq "  1) $first_archive | 可删除 | 可校验 |" "$TMP/output"
+assert_history_prompt_order "确认将 $first_archive 标记为永久保留？自动过期清理会跳过此备份。"
+[[ -f "$BACKUP_DIR/$first_archive.keep" ]]
+: > "$TMP/prompts"
+manage_backup_history <<< $'2\n2\n1\nyes' > "$TMP/output"
+assert_history_prompt_order "确认取消 $first_archive 的永久保留？超过 RETENTION_DAYS 后可能被自动清理。"
+[[ ! -e "$BACKUP_DIR/$first_archive.keep" ]]
+: > "$TMP/prompts"
+manage_backup_history <<< $'2\n3\n1\nno' > "$TMP/output" 2>&1
+[[ -f "$BACKUP_DIR/$first_archive" ]]
+grep -Fq '已取消。' "$TMP/output"
+manage_backup_history <<< $'2\n3\n1\nyes' > "$TMP/output"
+assert_history_prompt_order "确认删除备份组 $first_archive？"
+[[ ! -e "$BACKUP_DIR/$first_archive" && ! -e "$BACKUP_DIR/$first_archive.sha256" ]]
 
 lock_status=1
-if manage_backup_history <<< $'3\n1\n3\nyes' >/dev/null 2>&1; then
+if manage_backup_history <<< $'3\n3\n2\nyes' >/dev/null 2>&1; then
   echo 'FAIL: allowed WebDAV deletion during backup' >&2
   exit 1
 fi
-[[ "$(cat "$TMP/deleted")" == "$second_archive" ]]
+[[ "$(tail -1 "$TMP/deleted")" == "$second_archive" ]]
 
 list_status=1
 if manage_backup_history <<< '3' > "$TMP/output"; then
@@ -132,7 +183,6 @@ BACKUP_DIR="$TMP/local-backups"
 mkdir -p "$BACKUP_DIR"
 printf 'local backup\n' > "$BACKUP_DIR/$first_archive"
 make_ssh_command() { return 0; }
-vw_format_bytes() { printf '%s bytes' "$1"; }
 mktemp() { command mktemp -d "$TMP/github.XXXXXX"; }
 git() {
   case "$1" in
@@ -141,19 +191,30 @@ git() {
       case "$3" in
         config|add|commit) return 0 ;;
         diff) return 1 ;;
-        push) touch "$TMP/push-attempted"; return 1 ;;
+        push) touch "$TMP/push-attempted"; return "$push_status" ;;
       esac
       ;;
   esac
 }
+push_status=1
 if manage_backup_history <<< $'1\n3\n1\nyes' > "$TMP/output" 2>&1; then
   echo 'FAIL: GitHub push failure was treated as success' >&2
   exit 1
 fi
 [[ -f "$TMP/push-attempted" && -f "$BACKUP_DIR/$first_archive" ]]
 grep -Fq 'GitHub 推送失败' "$TMP/output"
+grep -Fq "  1) $first_archive | 可删除 | 配套缺失 | 0 bytes" "$TMP/output"
+assert_history_prompt_order "确认删除备份组 $first_archive？"
+
+push_status=0
+manage_backup_history <<< $'1\n1\n1\nyes' > "$TMP/output"
+[[ -f "$BACKUP_DIR/$first_archive.keep" ]]
+grep -Fq 'GitHub 保留状态已同步到本地备份副本' "$TMP/output"
+manage_backup_history <<< $'1\n2\n1\nyes' > "$TMP/output"
+[[ ! -e "$BACKUP_DIR/$first_archive.keep" ]]
 
 VERSION=1.4.8
+VERSION_UPDATED_AT='2026/12/07 21:10'
 BACKUP_TARGET=github
 SYSTEMD_TIME='*-*-* 05:20:00'
 systemctl() { printf 'LoadState=loaded\nActiveState=active\n'; }
@@ -161,6 +222,8 @@ printf '%s\n' 'BACKUP_TARGET=webdav' 'STATUS=failed' 'FINISHED_AT=2026-11-22\ 17
 render_main_menu > "$TMP/output"
 [[ "$BACKUP_TARGET" == github ]]
 grep -Fq '定时备份目标：GitHub · 自动备份：运行中' "$TMP/output"
+grep -Fq 'v1.4.8 更新于2026/12/07 21:10' "$TMP/output"
+! grep -Fqi 'tag:' "$TMP/output"
 grep -Fq '2026-11-22 17:18:39 CST · WebDAV · 失败' "$TMP/output"
 grep -Fq '本地校验：通过 · 服务恢复：通过 · 远端核验：未通过' "$TMP/output"
 

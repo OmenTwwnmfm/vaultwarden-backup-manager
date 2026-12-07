@@ -71,6 +71,7 @@ def main():
     wizard_commit.add_argument("staged_webdav", type=Path)
     commands.add_parser("location")
     commands.add_parser("list").add_argument("--manifests", action="store_true")
+    commands.add_parser("list-details")
     upload = commands.add_parser("upload")
     upload.add_argument("archive")
     remote_delete = commands.add_parser("remote-delete")
@@ -161,6 +162,9 @@ def main():
         elif args.command == "list":
             for name in client.list_archives(manifests=args.manifests):
                 print(name)
+        elif args.command == "list-details":
+            for row in client.list_details():
+                print("\t".join(map(str, row)))
         elif args.command == "upload":
             client.upload(Path(args.archive))
             print("WebDAV 上传与远端回读 SHA256 核验通过")

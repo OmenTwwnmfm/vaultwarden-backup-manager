@@ -137,7 +137,7 @@ class DAVHandler(http.server.BaseHTTPRequestHandler):
         self.server.requests.append(("PROPFIND", self.path))
         if not self.authorized():
             return
-        self.rfile.read(int(self.headers.get("Content-Length", "0")))
+        request_body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         requested = urllib.parse.unquote(self.path)
         if not requested.startswith(self.server.base):
             self.send_error(400)
@@ -193,6 +193,9 @@ class DAVHandler(http.server.BaseHTTPRequestHandler):
             resource = ET.SubElement(prop, "{DAV:}resourcetype")
             if name.endswith("/"):
                 ET.SubElement(resource, "{DAV:}collection")
+            elif b"<d:getcontentlength/>" in request_body and not getattr(self.server, "omit_content_length", False):
+                content_length = ET.SubElement(prop, "{DAV:}getcontentlength")
+                content_length.text = "invalid" if getattr(self.server, "invalid_content_length", False) else str(len(self.server.files[prefix + name]))
         for href in (() if relative else ("https://evil.invalid/" + NAME, self.server.base + "../" + NAME, self.server.base + "nested/" + NAME)):
             response = ET.SubElement(root, "{DAV:}response")
             ET.SubElement(response, "{DAV:}href").text = href
@@ -710,6 +713,8 @@ class WebDAVTests(unittest.TestCase):
         self.server.corrupt = False
         self.server.readonly = False
         self.server.redirect = False
+        self.server.omit_content_length = False
+        self.server.invalid_content_length = False
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.config = {"url": f"http://127.0.0.1:{self.server.server_port}/%E5%A4%87%E4%BB%BD%20files/", "username": "user", "secret": "secret-value"}
@@ -751,6 +756,40 @@ class WebDAVTests(unittest.TestCase):
         publication = [urllib.parse.unquote(path) for method, path in self.server.requests if method == "MOVE"]
         self.assertTrue(publication[-1].startswith(self.server.base + storage_layout.group_name(NAME) + "/" + NAME + ".sha256.upload-"))
 
+    def test_detailed_listing_reports_grouped_and_flat_backup_metadata_without_downloads(self):
+        grouped = storage_layout.group_name(NAME)
+        members = storage_layout.members_for(NAME)
+        for member in members:
+            self.server.files[grouped + "/" + member] = b"grouped"
+        self.server.files[grouped + "/.keep"] = b"protected"
+        self.server.collections.add(grouped + "/")
+        self.server.files[ROLLBACK] = b"flat archive"
+        self.server.files[ROLLBACK + ".keep"] = b"protected"
+
+        rows = self.client.list_details()
+        self.assertEqual(rows, [
+            (ROLLBACK, str(len(b"flat archive")), 1, "恢复前快照", "已保护", "配套缺失"),
+            (NAME, str(len(b"grouped") * len(members)), len(members), "常规备份", "已保护", "可校验"),
+        ])
+        self.assertTrue(all(method == "PROPFIND" for method, _ in self.server.requests))
+
+    def test_detailed_listing_marks_unavailable_or_invalid_sizes_unknown(self):
+        self.server.files[NAME] = b"archive"
+        self.server.files[NAME + ".sha256"] = b"checksum"
+        self.server.omit_content_length = True
+        rows = self.client.list_details()
+        self.assertEqual(rows[0][1], "?")
+        self.assertEqual(rows[0][5], "可校验")
+
+        self.server.omit_content_length = False
+        self.server.invalid_content_length = True
+        rows = self.client.list_details()
+        self.assertEqual(rows[0][1], "?")
+
+        self.server.files.clear()
+        self.server.files[NAME + ".keep"] = b"stale keep marker"
+        self.assertEqual(self.client.list_details(), [])
+
     def test_upload_from_cli_and_private_configuration(self):
         config_path = self.directory / "webdav.json"
         config_path.write_text(json.dumps(self.config), encoding="utf-8")
@@ -764,6 +803,13 @@ class WebDAVTests(unittest.TestCase):
         output = subprocess.check_output([sys.executable, "-B", str(ROOT / "scripts/vw-storage.py"), "--config", str(config_path), "upload", str(self.archive)], text=True, encoding="utf-8")
         self.assertIn("SHA256", output)
         self.assertNotIn("secret-value", output)
+        self.server.requests.clear()
+        listing = subprocess.check_output([sys.executable, "-B", str(ROOT / "scripts/vw-storage.py"), "--config", str(config_path), "list-details"], text=True, encoding="utf-8")
+        fields = listing.rstrip("\n").split("\t")
+        self.assertEqual(len(fields), 6)
+        self.assertEqual(fields[0], NAME)
+        self.assertEqual(fields[4:], ["可删除", "可校验"])
+        self.assertTrue(all(method == "PROPFIND" for method, _ in self.server.requests))
 
     def test_existing_empty_collection_upload_uses_canonical_path(self):
         self.server.collections.add(storage_layout.group_name(NAME) + "/")
