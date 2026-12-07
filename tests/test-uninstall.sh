@@ -4,6 +4,7 @@ TEST_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 TEST_TEMP="$(mktemp -d)"
 trap 'find "$TEST_TEMP" -depth -delete' EXIT
 source "$TEST_ROOT/scripts/vw-uninstall.sh"
+selection=""
 
 fail() { printf 'FAIL: %s\n' "$*" >&2; exit 1; }
 VBM_UNINSTALL_DATA_DIR="$TEST_TEMP/data"

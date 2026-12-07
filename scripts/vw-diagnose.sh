@@ -52,6 +52,9 @@ if [[ -f "$CONFIG_FILE" ]]; then
   printf 'Systemd frequency: %s\n' "${BACKUP_FREQUENCY:-daily}"
   printf 'Systemd schedule: %s\n' "${SYSTEMD_TIME:-*-*-* 05:20:00}"
   printf 'Notification method: %s\n' "${NOTIFY_METHOD:-none}"
+  if [[ "${PRIMARY_TARGET:-${BACKUP_TARGET:-}}" == github || "${PRIMARY_TARGET:-${BACKUP_TARGET:-}}" == both || "${SECONDARY_TARGET:-none}" == github ]]; then
+    vw_report_github_capacity || echo '[注意] 仓库容量阈值配置无效。'
+  fi
   fi
 else
   echo "Configuration: MISSING ($CONFIG_FILE)"

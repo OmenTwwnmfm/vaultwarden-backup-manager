@@ -11,6 +11,9 @@ install_helper_scripts() {
   for module in "${MANAGER_MODULES[@]}"; do
     [[ -f "$source_dir/$module" ]] || { err "缺少管理器模块 $module。"; return 1; }
   done
+  for module in "${STORAGE_MODULES[@]}"; do
+    [[ -f "$source_dir/$module" && ! -L "$source_dir/$module" ]] || { err "缺少存储模块 $module 或模块为链接。"; return 1; }
+  done
   [[ -f "$source_dir/vw-manager.sh" && -f "$source_dir/vw-common.sh" && -f "$source_dir/vw-backup.sh" && -f "$source_dir/vw-restore-prepare.sh" && -f "$source_dir/vw-archive-check.py" && -f "$source_dir/vw-manifest.py" && -f "$source_dir/vw-diagnose.sh" && -f "$source_dir/vw-performance.py" && -f "$source_dir/vbm-launcher.sh" ]] || {
     err "项目脚本不完整，缺少公共库、备份/恢复或归档检查工具。"
     return 1
@@ -19,6 +22,9 @@ install_helper_scripts() {
   install -o root -g root -m 644 "$source_dir/vw-common.sh" /usr/local/libexec/vw-common.sh || return 1
   install -o root -g root -m 644 "$source_dir/vw-maintenance.sh" /usr/local/libexec/vw-maintenance.sh || return 1
   for module in "${MANAGER_MODULES[@]}"; do
+    install -o root -g root -m 644 "$source_dir/$module" "/usr/local/libexec/$module" || return 1
+  done
+  for module in "${STORAGE_MODULES[@]}"; do
     install -o root -g root -m 644 "$source_dir/$module" "/usr/local/libexec/$module" || return 1
   done
   install -o root -g root -m 700 "$source_dir/vw-backup.sh" "$BACKUP_SCRIPT" || return 1
@@ -55,6 +61,8 @@ PYVBM
   ok "后台脚本已安装/更新："
   echo "  /usr/local/libexec/vw-common.sh"
   for module in "${MANAGER_MODULES[@]}"; do echo "  /usr/local/libexec/$module"; done
+  for module in "${STORAGE_MODULES[@]}"; do echo "  /usr/local/libexec/$module"; done
+  echo "  /usr/local/libexec/vw-storage.py"
   echo "  /usr/local/libexec/vw-manifest.py"
   echo "  /usr/local/libexec/vw-archive-check.py"
   echo "  $BACKUP_SCRIPT"

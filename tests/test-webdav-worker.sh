@@ -36,7 +36,7 @@ vw_require_single_data_mount() { return 0; }
 vw_notify() { return 0; }
 vw_format_bytes() { printf '%s bytes' "$1"; }
 COMMON
-sed -n '/^vw_timeout() {/,/^}/p; /^vw_docker() {/,/^}/p' "$ROOT/scripts/vw-common.sh" >> "$TMP/common.sh"
+sed -n '/^vw_timeout() {/,/^}/p; /^vw_docker() {/,/^}/p; /^vw_github_warn_mib() {/,/^}/p' "$ROOT/scripts/vw-common.sh" >> "$TMP/common.sh"
 cat > "$TMP/bin/docker" <<'DOCKER'
 #!/usr/bin/env bash
 [[ "$1" == start ]] || exit 1

@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 
+VBM_UNINSTALL_STORAGE_MODULES=(vw_storage_types.py vw_storage_layout.py vw_storage_integrity.py vw_storage_signing.py vw_storage_retention.py vw_storage_webdav.py vw_storage_config.py vw_storage_cli.py)
+
 vbm_uninstall_ask() {
   local destination="$1" label="$2" description="$3" uninstall_answer
   printf '\n========== %s ==========\n%s\n' "$label" "$description"
@@ -153,7 +155,12 @@ vbm_uninstall_validate_file() {
       [[ ! -e "$target" && ! -L "$target" ]] && return 0
       return 1 ;;
     /etc/vaultwarden-backup.conf|/etc/vaultwarden-webdav.json|/etc/logrotate.d/vaultwarden-backup|/etc/systemd/system/vw-backup.service|/etc/systemd/system/vw-backup.timer|/usr/local/bin/vbm|/usr/local/sbin/vw-backup.sh|/usr/local/sbin/vw-restore-prepare.sh|/usr/local/sbin/vw-diagnose.sh|/usr/local/sbin/vw-manager.sh|/usr/local/sbin/vw-uninstall.sh|/usr/local/libexec/vw-common.sh|/usr/local/libexec/vw-maintenance.sh|/usr/local/libexec/vw-archive-check.py|/usr/local/libexec/vw-manifest.py|/usr/local/libexec/vw-performance.py|/usr/local/libexec/vw-storage.py|/usr/local/libexec/manager-ops.sh|/usr/local/libexec/manager-systemd.sh|/usr/local/libexec/manager-github.sh|/usr/local/libexec/manager-config.sh|/usr/local/libexec/manager-backup.sh|/usr/local/libexec/manager-ui.sh|/usr/local/libexec/manager-restore.sh|/var/log/vaultwarden-backup.log|/var/log/vaultwarden-backup.log.*) ;;
-    *) [[ "$target" == "$VBM_UNINSTALL_IDENTITY" || "$target" == "$VBM_UNINSTALL_SSH_KEY" || "$target" == "${VBM_UNINSTALL_SSH_KEY}.pub" ]] || return 1 ;;
+    *)
+      local module module_allowed=false
+      for module in "${VBM_UNINSTALL_STORAGE_MODULES[@]}"; do
+        [[ "$target" != "/usr/local/libexec/$module" ]] || module_allowed=true
+      done
+      [[ "$module_allowed" == true || "$target" == "$VBM_UNINSTALL_IDENTITY" || "$target" == "$VBM_UNINSTALL_SSH_KEY" || "$target" == "${VBM_UNINSTALL_SSH_KEY}.pub" ]] || return 1 ;;
   esac
   [[ ! -L "$target" ]] || return 1
   canonical=$(readlink -m -- "$target") || return 1
@@ -207,7 +214,7 @@ vbm_uninstall_main() (
   local -a labels=('自动化配置' '已安装命令与后台程序' '备份配置与 WebDAV 凭据' '全部本地备份' 'GitHub 本地工作目录' 'age 恢复私钥' 'GitHub 专用 SSH 密钥' '独立备份签名密钥与信任名单' '日志、运行状态与诊断报告' '项目源码')
   local -a descriptions=(
     '删除 /etc/systemd/system/vw-backup.service、/etc/systemd/system/vw-backup.timer、/etc/logrotate.d/vaultwarden-backup；自动备份与日志轮转将不可用。'
-    '删除 /usr/local/bin/vbm、指向它的 /usr/bin/vbm、/usr/local/sbin/vw-backup.sh、vw-restore-prepare.sh、vw-diagnose.sh、vw-manager.sh、vw-uninstall.sh，以及 /usr/local/libexec/ 下的 vw-common.sh、vw-maintenance.sh、vw-archive-check.py、vw-manifest.py、vw-performance.py、vw-storage.py 和七个 manager-*.sh 模块；需重新安装才能使用这些命令。'
+    '删除 /usr/local/bin/vbm、指向它的 /usr/bin/vbm、/usr/local/sbin/vw-backup.sh、vw-restore-prepare.sh、vw-diagnose.sh、vw-manager.sh、vw-uninstall.sh，以及 /usr/local/libexec/ 下的 vw-common.sh、vw-maintenance.sh、vw-archive-check.py、vw-manifest.py、vw-performance.py、vw-storage.py、八个 vw_storage_*.py 和七个 manager-*.sh 模块；需重新安装才能使用这些命令。'
     '删除 /etc/vaultwarden-backup.conf 和 /etc/vaultwarden-webdav.json；请先安全保存 age 公钥、仓库地址和所需凭据，之后必须重新配置。'
     "$VBM_UNINSTALL_BACKUP_DIR：删除所有本地密文、清单、校验、签名、.keep、恢复前快照和未上传备份；请先验证远端或离线副本。"
     "$VBM_UNINSTALL_REPO_DIR：删除整个本地 Git 工作树和历史（含未推送文件）；不会删除 GitHub 远端仓库。"
@@ -238,6 +245,7 @@ vbm_uninstall_main() (
   if [[ "${selections[1]}" == yes ]]; then
     files+=(/usr/bin/vbm /usr/local/bin/vbm /usr/local/sbin/vw-backup.sh /usr/local/sbin/vw-restore-prepare.sh /usr/local/sbin/vw-diagnose.sh /usr/local/sbin/vw-manager.sh /usr/local/sbin/vw-uninstall.sh)
     for path in vw-common.sh vw-maintenance.sh vw-archive-check.py vw-manifest.py vw-performance.py vw-storage.py manager-ops.sh manager-systemd.sh manager-github.sh manager-config.sh manager-backup.sh manager-ui.sh manager-restore.sh; do files+=("/usr/local/libexec/$path"); done
+    for path in "${VBM_UNINSTALL_STORAGE_MODULES[@]}"; do files+=("/usr/local/libexec/$path"); done
   fi
   [[ "${selections[2]}" != yes ]] || files+=(/etc/vaultwarden-backup.conf /etc/vaultwarden-webdav.json)
   [[ "${selections[3]}" != yes ]] || { directories+=("$VBM_UNINSTALL_BACKUP_DIR"); directory_kinds+=(backups); }

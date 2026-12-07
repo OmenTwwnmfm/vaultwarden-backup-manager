@@ -254,6 +254,7 @@ load_config() {
   WEBDAV_MIN_KEEP="${WEBDAV_MIN_KEEP:-7}"
   ALERT_MAX_BACKUP_AGE_HOURS="${ALERT_MAX_BACKUP_AGE_HOURS:-}"
   ALERT_MAX_DRILL_AGE_DAYS="${ALERT_MAX_DRILL_AGE_DAYS:-90}"
+  GITHUB_REPO_WARN_MIB=$(vw_github_warn_mib) || return 1
   CONTAINER_MATCH="${CONTAINER_MATCH:-}"
   GITHUB_REPO="${GITHUB_REPO:-}"
   GITHUB_BRANCH="${GITHUB_BRANCH:-main}"
@@ -275,6 +276,7 @@ write_config() {
     printf 'REPO_DIR=%q\n' "$repo_dir"
     printf 'RETENTION_DAYS=%q\n' "$retention"
     printf 'MAX_FILE_MIB=%q\n' "$max_mib"
+    printf 'GITHUB_REPO_WARN_MIB=%q\n' "${GITHUB_REPO_WARN_MIB:-500}"
     printf 'AGE_IDENTITY_DEFAULT=%q\n' "$identity_default"
     printf 'SYSTEMD_TIME=%q\n' "${SYSTEMD_TIME:-*-*-* 05:20:00}"
     printf 'BACKUP_FREQUENCY=%q\n' "${BACKUP_FREQUENCY:-daily}"
@@ -523,7 +525,9 @@ accept_backup_signature() {
       while true; do
         response=$(read_default "输入 UNSIGNED 继续（0 返回）" "") || return 2
         case "$response" in
-          UNSIGNED) ALLOW_UNSIGNED=1; return 0 ;;
+          UNSIGNED)
+            # shellcheck disable=SC2034 # read by restore/verification modules
+            ALLOW_UNSIGNED=1; return 0 ;;
           0|00|q|Q) return 2 ;;
           *) err "输入不匹配，请输入 UNSIGNED 确认，或输入 0 返回。" ;;
         esac
@@ -544,6 +548,7 @@ accept_backup_signature() {
             err "公钥验签通过但写入 allowed_signers 失败；本次操作停止，未使用该公钥继续。"
             return 1
           fi
+          # shellcheck disable=SC2034 # read by restore/verification modules
           VW_TRUSTED_SIGNER="$candidate"
           ok "公钥已验证并加入 allowed_signers。"
           return 0

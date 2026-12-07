@@ -10,7 +10,7 @@
 ![Deploy](https://img.shields.io/badge/deploy-1Panel%20%7C%20Compose%20%7C%20Docker-1677ff)
 ![Encryption](https://img.shields.io/badge/encryption-age-16a34a)
 ![Scheduler](https://img.shields.io/badge/scheduler-systemd-6d28d9)
-[![Version](https://img.shields.io/badge/version-1.7.1-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.7.1)
+[![Version](https://img.shields.io/badge/version-1.7.2-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.7.2)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Tests](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/actions/workflows/ci.yml/badge.svg)
 
@@ -28,13 +28,13 @@
 
 > **源码仓库与备份存储必须分离。** 本仓库仅放项目代码和文档。GitHub 备份目标须使用独立 Private 仓库，WebDAV 须使用专用目录。不要把数据库、附件、age 私钥、SSH 私钥、WebDAV 凭据、真实配置或其他秘密提交到源码仓库。
 
-**v1.7.1：分组存储与历史保护。** 新备份在本地、GitHub、WebDAV 均按备份 ID 建目录，保留原六文件名，永久兼容旧版平铺备份。`[10]` 统一支持三种来源的保留、取消保留和删除，移除重复的 `[11]`。陌生签名公钥须验签成功并确认后才写入信任名单。升级后运行 `[22]` 同步后台脚本；生产部署前请阅读[本轮验收记录与边界](docs/生产验收-2026-12-06.md)。
+**v1.7.2：存储模块拆分与容量轮换。** 存储 CLI 保持不变，内部拆成八个模块；`[22]` 同步安装并校验模块。GitHub 仓库容量默认达到 500 MiB 时告警，可设置 `GITHUB_REPO_WARN_MIB`；手册提供保留旧私库作为冷备的[仓库轮换流程](docs/完整使用手册.md#备份仓库轮换)。继续兼容 v1.7.1 分组目录、旧版平铺备份、三来源历史保护和显式签名信任。生产部署前请阅读[本轮验收记录与边界](docs/生产验收-2026-12-07.md)。
 
 ## 主菜单预览
 
 ![Vaultwarden Backup Manager v1.7.1 主菜单截图，统一历史管理并支持手动和定时双目标备份](docs/images/vbm-main-menu.png)
 
-上图为 v1.7.1 主菜单，原 `[11]` 已合并至 `[10]`，统一管理 GitHub、本地和 WebDAV 历史备份。`[02]` 立即备份和 `[14]` 自动备份均支持 GitHub、WebDAV 或双目标；选择 `both` 后共用一次快照，依次上传并核验两端，两端均成功才报告整体成功。
+上图为 v1.7.1 主菜单，菜单结构也适用于 v1.7.2；原 `[11]` 已合并至 `[10]`，统一管理 GitHub、本地和 WebDAV 历史备份。`[02]` 立即备份和 `[14]` 自动备份均支持 GitHub、WebDAV 或双目标；选择 `both` 后共用一次快照，依次上传并核验两端，两端均成功才报告整体成功。
 
 截图中的定时目标、运行状态、最近备份时间和核验结果仅为示例，实际以本机配置与运行结果为准。临时执行一次双目标备份不会自动修改原有定时目标。
 
@@ -377,7 +377,7 @@ CI 在每次推送和 Pull Request 时运行（见仓库 Actions 中的 Tests �
 ```bash
 # Shell 语法与静态检查
 for script in run.sh scripts/*.sh tests/*.sh; do bash -n "$script"; done
-shellcheck --severity=error run.sh scripts/*.sh tests/*.sh
+shellcheck -x --severity=warning run.sh scripts/*.sh tests/*.sh
 
 # 全部测试
 for test in tests/*.sh; do bash "$test"; done

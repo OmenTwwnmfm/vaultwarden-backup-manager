@@ -22,9 +22,11 @@ warn_if_helpers_stale
 mkdir -p "$TMP/project/scripts"
 touch "$TMP/project/run.sh" "$TMP/project/scripts/vw-backup.sh"
 SCRIPT_DIR="$TMP/project/scripts"
+STORAGE_MODULES=(vw_storage_layout.py)
 warn_if_helpers_stale
 grep -Fq '后台脚本与当前源码不同' "$TMP/warnings"
 grep -Fq 'vw-common.sh' "$TMP/warnings"
 grep -Fq 'vw-storage.py' "$TMP/warnings"
+grep -Fq 'vw_storage_layout.py' "$TMP/warnings"
 
 echo 'PASS: helper staleness check skips installed mode and covers all installed tools'

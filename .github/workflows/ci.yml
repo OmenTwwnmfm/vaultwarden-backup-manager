@@ -22,10 +22,8 @@ jobs:
       - name: Check shell syntax
         run: |
           for script in run.sh scripts/*.sh tests/*.sh; do bash -n "$script"; done
-      - name: Run ShellCheck
-        run: shellcheck --severity=error run.sh scripts/*.sh tests/*.sh
-      - name: Report ShellCheck warnings (baseline, non-blocking)
-        run: shellcheck --severity=warning run.sh scripts/*.sh tests/*.sh || echo "::warning::ShellCheck warnings present; see log"
+      - name: Run ShellCheck (warnings are blocking)
+        run: shellcheck -x --severity=warning run.sh scripts/*.sh tests/*.sh
       - name: Run shell tests
         run: |
           for test in tests/*.sh; do bash "$test"; done
@@ -34,6 +32,8 @@ jobs:
           python -B tests/test-archive-check.py
           python -B tests/test-storage.py
           python -B -m compileall -q scripts tests
+      - name: Verify Git retry test config isolation
+        run: GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null bash tests/test-git-retry.sh
 
   python-minimum:
     # Debian 11 ships Python 3.9 and Ubuntu 22.04 ships 3.10; keep both working.

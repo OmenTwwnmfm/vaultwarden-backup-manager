@@ -23,3 +23,33 @@ if grep -nE '^[[:space:]]*(source|\.)[[:space:]]' "$MANAGER" "$ROOT"/scripts/man
   echo "FAIL: manager code sources files without vbm_source_trusted" >&2; exit 1
 fi
 echo "PASS: manager modules are trusted-sourced, installed and staleness-checked"
+PYTHON_BIN="$(command -v python || command -v python3)"
+"$PYTHON_BIN" -B - "$ROOT" <<'PY'
+import ast
+from pathlib import Path
+import re
+import sys
+
+root = Path(sys.argv[1])
+manager = (root / "scripts/vw-manager.sh").read_text(encoding="utf-8")
+listed = set(re.search(r"^STORAGE_MODULES=\(([^)]+)\)", manager, re.M)[1].split())
+present = {path.name for path in (root / "scripts").glob("vw_storage_*.py")}
+assert listed == present, (listed, present)
+tree = ast.parse((root / "scripts/vw-storage.py").read_text(encoding="utf-8"))
+manifest = next(node.value for node in tree.body if isinstance(node, ast.Assign) and any(isinstance(target, ast.Name) and target.id == "STORAGE_MODULES" for target in node.targets))
+assert {name + ".py" for name in ast.literal_eval(manifest)} == listed
+installer = (root / "scripts/manager-systemd.sh").read_text(encoding="utf-8")
+stale = (root / "scripts/vw-maintenance.sh").read_text(encoding="utf-8")
+uninstaller = (root / "scripts/vw-uninstall.sh").read_text(encoding="utf-8")
+assert 'for module in "${STORAGE_MODULES[@]}"; do' in installer
+assert 'STORAGE_MODULES[@]' in stale
+uninstall_list = set(re.search(r"^VBM_UNINSTALL_STORAGE_MODULES=\(([^)]+)\)", uninstaller, re.M)[1].split())
+assert uninstall_list == listed
+assert uninstaller.count('${VBM_UNINSTALL_STORAGE_MODULES[@]}') == 2
+for name in listed:
+    module = ast.parse((root / "scripts" / name).read_text(encoding="utf-8"))
+    for node in ast.walk(module):
+        if isinstance(node, ast.ImportFrom) and node.module.startswith("vw_storage_"):
+            assert node.module + ".py" in listed
+print("PASS: Python module dependencies, trusted loader, install, staleness and uninstall manifests match")
+PY

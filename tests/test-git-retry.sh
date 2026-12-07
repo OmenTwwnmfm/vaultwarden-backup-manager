@@ -6,6 +6,10 @@ TMP="$(mktemp -d)"
 trap 'rm -rf -- "$TMP"' EXIT
 mkdir -p "$TMP/bin" "$TMP/backup" "$TMP/tmp"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+# Environment-injected Git config overrides repository core.hooksPath, so a
+# sandbox can silently bypass the rejection hook. Isolate this local fixture.
+unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GIT_CONFIG GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
+unset GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR
 unset GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL EMAIL
 
 git init --quiet --bare --initial-branch=main "$TMP/remote.git"
@@ -80,7 +84,7 @@ vw_require_free_space() { return 0; }
 
 mkdir "$TMP/hooks"
 git -C "$REPO_DIR" config core.hooksPath "$TMP/hooks"
-printf '#!/bin/sh\nexit 1\n' > "$TMP/hooks/pre-commit"
+printf '#!/bin/sh\nprintf invoked > "%s"\nexit 1\n' "$TMP/hook-invoked" > "$TMP/hooks/pre-commit"
 chmod +x "$TMP/hooks/pre-commit"
 printf 'unrelated staged change\n' > "$REPO_DIR/other.txt"
 git -C "$REPO_DIR" add other.txt
@@ -88,6 +92,7 @@ if upload_snapshot github "$BACKUP_DIR/$archive_name"; then exit 1; fi
 [[ "$(git -C "$REPO_DIR" diff --cached --name-only)" == other.txt ]]
 git -C "$REPO_DIR" reset -q -- other.txt
 if upload_snapshot github "$BACKUP_DIR/$archive_name"; then exit 1; fi
+[[ -f "$TMP/hook-invoked" ]]
 git -C "$REPO_DIR" diff --cached --quiet
 cmp "$BACKUP_DIR/$archive_name" "$REPO_DIR/${archive_name%.tar.gz.age}/$archive_name"
 [[ ! -e "$VW_TEST_INJECTED" ]]

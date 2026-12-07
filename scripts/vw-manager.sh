@@ -5,14 +5,22 @@ set -Eeuo pipefail
 umask 077
 unset VW_CONFIG_FILE VW_LOG_FILE VW_LOCK_FILE VW_STATE_DIR VW_COMMON_LIB VW_MANIFEST_TOOL VW_ARCHIVE_CHECK_TOOL VW_MIN_FREE_MB VW_PERF_FILE VW_PERF_LOCK_FILE VW_DIAG_REPORT_DIR VW_WEBDAV_CONFIG_FILE
 
-VERSION="1.7.1"
+VERSION="1.7.2"
+# shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
 CONFIG_FILE="/etc/vaultwarden-backup.conf"
+# shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
 BACKUP_SCRIPT="/usr/local/sbin/vw-backup.sh"
+# shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
 RESTORE_SCRIPT="/usr/local/sbin/vw-restore-prepare.sh"
+# shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
 MANAGER_SCRIPT="/usr/local/sbin/vw-manager.sh"
+# shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
 LOG_FILE="/var/log/vaultwarden-backup.log"
+# shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
 WEBDAV_CONFIG_FILE="/etc/vaultwarden-webdav.json"
+# shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
 BACKUP_SIGNING_DIR="/etc/vaultwarden-backup-signing"
+# shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
 BACKUP_LOCK_FILE="/run/lock/vaultwarden-backup.lock"
 BACKUP_RESULT_FILE="/var/lib/vaultwarden-backup/last-result.env"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,10 +53,21 @@ MAINTENANCE_LIB="$SCRIPT_DIR/vw-maintenance.sh"
 [[ -f "$MAINTENANCE_LIB" ]] || MAINTENANCE_LIB="/usr/local/libexec/vw-maintenance.sh"
 vbm_source_trusted "$MAINTENANCE_LIB" || exit 1
 
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; BLUE='\033[0;34m'; NC='\033[0m'
+# shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
+RED='\033[0;31m'
+# shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
+GREEN='\033[0;32m'
+# shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
+YELLOW='\033[1;33m'
+# shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
+BLUE='\033[0;34m'
+# shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
+NC='\033[0m'
 
 # Manager modules live next to vw-common.sh: scripts/ in a checkout, /usr/local/libexec when installed.
 MANAGER_MODULES=(manager-ops.sh manager-systemd.sh manager-github.sh manager-config.sh manager-backup.sh manager-ui.sh manager-restore.sh)
+# shellcheck disable=SC2034 # read by installer and staleness modules
+STORAGE_MODULES=(vw_storage_types.py vw_storage_layout.py vw_storage_integrity.py vw_storage_signing.py vw_storage_retention.py vw_storage_webdav.py vw_storage_config.py vw_storage_cli.py)
 MANAGER_MODULE_DIR=$(dirname -- "$COMMON_LIB")
 for manager_module in "${MANAGER_MODULES[@]}"; do
   vbm_source_trusted "$MANAGER_MODULE_DIR/$manager_module" || exit 1

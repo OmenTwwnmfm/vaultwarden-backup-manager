@@ -79,16 +79,9 @@ show_operational_status() {
 # Report the object store size and warn before the latest backup outgrows the
 # single-file limit.
 show_github_capacity() {
-  local repo="${REPO_DIR:-/opt/vw-github-repo}" kib last_bytes="" limit_bytes result_file
+  local last_bytes="" limit_bytes result_file
   result_file="${BACKUP_RESULT_FILE:-/var/lib/vaultwarden-backup/last-result.env}"
-  if kib=$(vw_git_repo_kib "$repo" 2>/dev/null); then
-    printf 'GitHub 备份仓库 Git 对象体积：%s MiB（%s）\n' "$((kib / 1024))" "$repo"
-    if (( kib >= 1024 * 1024 )); then
-      echo "[注意] 仓库已超过 1 GiB。删除备份不会缩小 Git 历史，请参考手册「GitHub 仓库容量」处理。"
-    fi
-  else
-    echo "GitHub 备份仓库 Git 对象体积：无法读取（本地工作目录不存在：$repo）"
-  fi
+  vw_report_github_capacity || return 1
   if [[ -f "$result_file" && ! -L "$result_file" ]]; then
     last_bytes=$(sed -n 's/^BACKUP_BYTES=\([0-9][0-9]*\)$/\1/p' "$result_file" | head -n 1)
   fi
@@ -123,6 +116,9 @@ warn_if_helpers_stale() {
   check_helper "$SCRIPT_DIR/vw-manager.sh" "$MANAGER_SCRIPT"
   check_helper "$SCRIPT_DIR/vw-uninstall.sh" /usr/local/sbin/vw-uninstall.sh
   for module in ${MANAGER_MODULES[@]+"${MANAGER_MODULES[@]}"}; do
+    check_helper "$SCRIPT_DIR/$module" "/usr/local/libexec/$module"
+  done
+  for module in ${STORAGE_MODULES[@]+"${STORAGE_MODULES[@]}"}; do
     check_helper "$SCRIPT_DIR/$module" "/usr/local/libexec/$module"
   done
   if ((${#mismatched[@]})); then

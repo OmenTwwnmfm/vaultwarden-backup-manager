@@ -234,7 +234,7 @@ vw_find_target() {
   export VW_DETECTED_CONTAINER VW_DETECTED_IMAGE VW_DETECTED_STATUS VW_DETECTED_DATA_DIR VW_DETECTED_HEALTH
 }
 
-VW_CONFIG_KEYS=(CONTAINER DATA_DIR AGE_RECIPIENT GITHUB_REPO GITHUB_BRANCH GITHUB_SSH_KEY BACKUP_DIR REPO_DIR RETENTION_DAYS MAX_FILE_MIB AGE_IDENTITY_DEFAULT SYSTEMD_TIME BACKUP_FREQUENCY MIN_FREE_MB GIT_PUSH_RETRIES GIT_RETRY_DELAY NOTIFY_METHOD TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID NTFY_URL NTFY_TOKEN WEBHOOK_URL NOTIFY_ON_SUCCESS NOTIFY_ON_FAILURE NOTIFY_RESTORE_ON_SUCCESS NOTIFY_RESTORE_ON_FAILURE BACKUP_TARGET PRIMARY_TARGET SECONDARY_TARGET SNAPSHOT_MODE WEBDAV_RETENTION_DAYS WEBDAV_MIN_KEEP ALERT_MAX_BACKUP_AGE_HOURS ALERT_MAX_DRILL_AGE_DAYS CONTAINER_MATCH DOCKER_TIMEOUT_SECONDS SQLITE_TIMEOUT_SECONDS SNAPSHOT_TIMEOUT_SECONDS HEALTH_TIMEOUT_SECONDS)
+VW_CONFIG_KEYS=(CONTAINER DATA_DIR AGE_RECIPIENT GITHUB_REPO GITHUB_BRANCH GITHUB_SSH_KEY BACKUP_DIR REPO_DIR RETENTION_DAYS MAX_FILE_MIB GITHUB_REPO_WARN_MIB AGE_IDENTITY_DEFAULT SYSTEMD_TIME BACKUP_FREQUENCY MIN_FREE_MB GIT_PUSH_RETRIES GIT_RETRY_DELAY NOTIFY_METHOD TELEGRAM_BOT_TOKEN TELEGRAM_CHAT_ID NTFY_URL NTFY_TOKEN WEBHOOK_URL NOTIFY_ON_SUCCESS NOTIFY_ON_FAILURE NOTIFY_RESTORE_ON_SUCCESS NOTIFY_RESTORE_ON_FAILURE BACKUP_TARGET PRIMARY_TARGET SECONDARY_TARGET SNAPSHOT_MODE WEBDAV_RETENTION_DAYS WEBDAV_MIN_KEEP ALERT_MAX_BACKUP_AGE_HOURS ALERT_MAX_DRILL_AGE_DAYS CONTAINER_MATCH DOCKER_TIMEOUT_SECONDS SQLITE_TIMEOUT_SECONDS SNAPSHOT_TIMEOUT_SECONDS HEALTH_TIMEOUT_SECONDS)
 
 # Write every known setting from the current shell variables. Callers must
 # hold the config lock; use vw_save_config or vw_update_config_values.
@@ -309,6 +309,28 @@ vw_git_repo_kib() {
   [[ -d "$repo/.git" ]] || return 1
   counts=$(git -C "$repo" count-objects -v 2>/dev/null) || return 1
   awk '$1 == "size:" || $1 == "size-pack:" { total += $2 } END { print total + 0 }' <<<"$counts"
+}
+
+vw_github_warn_mib() {
+  local threshold="${GITHUB_REPO_WARN_MIB:-500}"
+  if [[ ! "$threshold" =~ ^[1-9][0-9]{0,6}$ ]] || (( threshold > 1048576 )); then
+    printf 'GITHUB_REPO_WARN_MIB 必须为 1..1048576 的整数 MiB。\n' >&2
+    return 1
+  fi
+  printf '%s\n' "$threshold"
+}
+
+vw_report_github_capacity() {
+  local repo="${REPO_DIR:-/opt/vw-github-repo}" kib threshold
+  threshold=$(vw_github_warn_mib) || return 1
+  if kib=$(vw_git_repo_kib "$repo" 2>/dev/null); then
+    printf 'GitHub 备份仓库 Git 对象体积：%s MiB / 告警阈值 %s MiB（%s）\n' "$((kib / 1024))" "$threshold" "$repo"
+    if (( kib >= threshold * 1024 )); then
+      echo '[注意] 仓库已达到容量告警阈值。删除备份不会缩小 Git 历史，请参考手册「备份仓库轮换」；旧仓库保留为冷备，不自动删除或改写历史。'
+    fi
+  else
+    echo "GitHub 备份仓库 Git 对象体积：无法读取（本地工作目录不存在：$repo）"
+  fi
 }
 
 # Notification endpoints must use HTTPS; plain HTTP is only accepted for a

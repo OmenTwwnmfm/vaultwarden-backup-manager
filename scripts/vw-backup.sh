@@ -157,6 +157,7 @@ SNAPSHOT_MODE="${SNAPSHOT_MODE:-stop}"
 [[ "$UPLOAD_TARGET" == github || "$UPLOAD_TARGET" == webdav ]] || { echo "ERROR: Backup target must be github, webdav or both."; exit 2; }
 REPO_DIR="${REPO_DIR:-/opt/vw-github-repo}"
 MAX_FILE_MIB="${MAX_FILE_MIB:-90}"
+GITHUB_REPO_WARN_MIB=$(vw_github_warn_mib) || exit 1
 
 required_vars=(CONTAINER DATA_DIR AGE_RECIPIENT BACKUP_DIR RETENTION_DAYS)
 for var in "${required_vars[@]}"; do [[ -n "${!var:-}" ]] || { echo "ERROR: Config value $var is empty."; exit 1; }; done
@@ -277,8 +278,8 @@ check_backup_ages() {
   fi
   if [[ "$BACKUP_TARGET" == github || "$BACKUP_TARGET" == both || "${SECONDARY_TARGET:-none}" == github ]] && [[ -d "${REPO_DIR:-}/.git" ]] &&
     declare -F vw_git_repo_kib >/dev/null && repo_kib=$(vw_git_repo_kib "$REPO_DIR"); then
-    if (( repo_kib >= 1024 * 1024 )); then
-      alert_once github-repo-size "Vaultwarden: the GitHub backup repository holds $((repo_kib / 1024)) MiB of Git objects. Deleting backups does not shrink Git history; see the manual section on GitHub capacity."
+    if (( repo_kib >= ${GITHUB_REPO_WARN_MIB:-500} * 1024 )); then
+      alert_once github-repo-size "Vaultwarden: the GitHub backup repository holds $((repo_kib / 1024)) MiB of Git objects (threshold ${GITHUB_REPO_WARN_MIB:-500} MiB). Deleting backups does not shrink Git history; rotate the repository and keep the old repository as cold backup."
     else
       clear_alert github-repo-size
     fi
