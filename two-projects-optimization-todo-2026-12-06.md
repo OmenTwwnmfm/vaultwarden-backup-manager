@@ -5,7 +5,7 @@
 
 ## vbm（vaultwarden-backup-manager v1.7.1）
 
-当前处理版本：v1.7.2。实现、本地审计、两台测试机最终远端复测及六镜像矩阵已通过；提交后的 CI 与发布门禁进度见 [2026-12-07 验收记录](docs/生产验收-2026-12-07.md)。未打勾项不得作为已验收或已发布。下方 VHM 原始清单不在本次范围内。
+当前处理版本：v1.7.2。VBM 四项全部完成，实现、本地审计、两台测试机最终远端复测、六镜像矩阵及实现提交七项 CI 均已通过；证据和最终发布门禁见 [2026-12-07 验收记录](docs/生产验收-2026-12-07.md)。下方 VHM 原始清单不在本次范围内，未打勾项不得作为已验收或已发布。
 
 ### 1. 拆分 vw-storage.py（趁它还没长成单体）
 
@@ -25,7 +25,7 @@
 
 - [x] 现状：原 CI 只以 `--severity=error` 阻断，现改为 `-x --severity=warning` 强制门禁。
 - [x] warning 改为阻断；跨模块误报逐条加有原因的 directive，无整体放行。本地 ShellCheck 0.11.0 及矩阵 0.9+ 通过。
-- [ ] 验收：CI 中 warning 步骤改为强制，main 上一次完整 CI 全绿
+- [x] 验收：CI 中 warning 步骤改为强制，main 实现提交 `c3a5ecd` 的七项任务全部通过，见 [CI 记录](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/actions/runs/47819908289)。
 
 ### 4. 备份仓库体积：阈值告警 + 轮换流程
 
