@@ -179,10 +179,12 @@ PY
 # VW_DETECTED_DATA_DIR, VW_DETECTED_HEALTH.
 vw_find_target() {
   local preferred_container="${1:-}" preferred_data_dir="${2:-}" require_running="${3:-true}"
-  local id name image status source canonical lower health
-  local -a names=() images=() statuses=() sources=() healths=() path_matches=()
+  local id name image status source canonical lower health container_ids
+  local -a ids=() names=() images=() statuses=() sources=() healths=() path_matches=()
   command -v docker >/dev/null 2>&1 || { vw_error '找不到 docker 命令。'; return 1; }
-  mapfile -t ids < <(vw_docker ps -aq)
+  container_ids=$(vw_docker ps -aq) || { vw_error '读取 Docker 容器列表失败，拒绝使用不完整的检测结果。'; return 1; }
+  [[ -n "$container_ids" ]] || { vw_error 'Docker 中没有任何容器。'; return 1; }
+  mapfile -t ids <<< "$container_ids"
   ((${#ids[@]} > 0)) || { vw_error 'Docker 中没有任何容器。'; return 1; }
   for id in "${ids[@]}"; do
     name=$(vw_docker inspect -f '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##') || continue
@@ -195,7 +197,7 @@ vw_find_target() {
       [[ "$lower" == *vaultwarden* || "$lower" == *bitwarden* ]] || continue
     fi
     [[ "$require_running" != true || "$status" == running ]] || continue
-    source=$(vw_docker inspect "$id" --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{"\n"}}{{end}}{{end}}' 2>/dev/null | sed '/^[[:space:]]*$/d')
+    source=$(vw_docker inspect "$id" --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{"\n"}}{{end}}{{end}}' 2>/dev/null | sed '/^[[:space:]]*$/d') || continue
     [[ -n "$source" && "$source" != *$'\n'* ]] || continue
     [[ -d "$source" && -s "$source/db.sqlite3" ]] || continue
     canonical=$(readlink -f -- "$source" 2>/dev/null) || continue
@@ -342,11 +344,13 @@ vw_notify_url_allowed() {
 }
 
 vw_find_container_by_data_dir() {
-  local expected_data_dir="$1" expected_canonical id name source canonical status image health
+  local expected_data_dir="$1" expected_canonical id name source canonical status image health container_ids
   local -a ids=() matched_names=() matched_images=() matched_statuses=() matched_healths=()
   [[ -d "$expected_data_dir" ]] || { vw_error "Vaultwarden 数据目录不存在：$expected_data_dir"; return 1; }
   expected_canonical=$(readlink -f -- "$expected_data_dir") || return 1
-  mapfile -t ids < <(vw_docker ps -aq)
+  container_ids=$(vw_docker ps -aq) || { vw_error '读取 Docker 容器列表失败，拒绝使用不完整的检测结果。'; return 1; }
+  [[ -n "$container_ids" ]] || { vw_error 'Docker 中没有任何容器。'; return 1; }
+  mapfile -t ids <<< "$container_ids"
   for id in "${ids[@]}"; do
     name=$(vw_docker inspect -f '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##') || continue
     source=$(vw_docker inspect "$id" --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{"\n"}}{{end}}{{end}}' 2>/dev/null | sed '/^[[:space:]]*$/d') || continue

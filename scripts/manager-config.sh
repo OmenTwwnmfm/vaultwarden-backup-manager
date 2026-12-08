@@ -496,7 +496,7 @@ configure_wizard() (
     echo "请确认离线副本至少两份且已验证可读；确认后建议从 VPS 删除这份私钥。"
     echo "将来恢复时，再把离线私钥临时复制到服务器，并在菜单 [08] 中填写路径。"
   fi
-  warn "请先用 [02] 完成备份测试，再用 [14] 安装自动备份。当前定时目标为 $BACKUP_TARGET。"
+  warn "请先用【立即执行备份】完成备份测试，再用【安装 / 修改自动备份】安装定时任务。当前定时目标为 $BACKUP_TARGET。"
   pause
 )
 
@@ -581,9 +581,9 @@ show_backup_locations() {
     github_location="已配置，请在配置文件中查看仓库地址"
   fi
   if [[ ! -e "$WEBDAV_CONFIG_FILE" && ! -L "$WEBDAV_CONFIG_FILE" ]]; then
-    webdav_location="未配置，请使用菜单 [12]"
+    webdav_location="未配置，请使用【配置 WebDAV 连接】"
   elif ! webdav_location=$(python3 "$STORAGE_TOOL" --config "$WEBDAV_CONFIG_FILE" location 2>/dev/null); then
-    webdav_location="无法读取，请检查菜单 [12] 的配置"
+    webdav_location="无法读取，请检查【配置 WebDAV 连接】中的设置"
   fi
 
   echo "========== 备份与密钥路径 =========="
@@ -631,7 +631,7 @@ check_configuration() {
         { err "次目标 GitHub 配置不完整：需要仓库、SSH 私钥和 Git 工作目录。"; return 1; }
       ;;
     webdav)
-      [[ -f "$WEBDAV_CONFIG_FILE" ]] || { err "次目标 WebDAV 尚未配置，请先运行菜单 [12]。"; return 1; }
+      [[ -f "$WEBDAV_CONFIG_FILE" ]] || { err "次目标 WebDAV 尚未配置，请先运行【配置 WebDAV 连接】。"; return 1; }
       ;;
     *) err "SECONDARY_TARGET 配置无效：$SECONDARY_TARGET"; return 1 ;;
   esac
@@ -644,7 +644,7 @@ check_configuration() {
     show_github_capacity
   fi
   if [[ "${SNAPSHOT_MODE:-stop}" == online ]]; then
-    warn "当前为 online 快照模式：只保证数据库一致，附件/Send 为尽力而为；生产环境推荐 stop 模式（菜单 [21]）。"
+    warn "当前为 online 快照模式：只保证数据库一致，附件/Send 为尽力而为；生产环境推荐 stop 模式（【配置备份策略】）。"
   fi
   if [[ "$BACKUP_TARGET" == webdav || "$BACKUP_TARGET" == both ]]; then
     python3 "$STORAGE_TOOL" list > /dev/null || return 1

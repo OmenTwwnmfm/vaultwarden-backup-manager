@@ -96,13 +96,13 @@ write_result() {
     printf 'REMOTE_VERIFIED_WEBDAV=%q\n' "$REMOTE_VERIFIED_WEBDAV"
     printf 'BACKUP_TARGET=%q\n' "${REQUESTED_TARGET:-${BACKUP_TARGET:-github}}"
     printf 'REASON=%q\n' "$reason"
-  } > "$tmp"
+  } > "$tmp" || { rm -f -- "$tmp"; return 1; }
   chmod 600 "$tmp" || { rm -f -- "$tmp"; return 1; }
   if (( EUID == 0 )); then chown root:root "$tmp" || { rm -f -- "$tmp"; return 1; }; fi
   vw_atomic_replace "$tmp" "$target" || { rm -f -- "$tmp"; return 1; }
   if [[ "$publish_last" == true ]]; then
     tmp=$(mktemp "$STATE_DIR/last-result.XXXXXX") || return 1
-    cp -- "$target" "$tmp"
+    cp -- "$target" "$tmp" || { rm -f -- "$tmp"; return 1; }
     chmod 600 "$tmp" || { rm -f -- "$tmp"; return 1; }
     if (( EUID == 0 )); then chown root:root "$tmp" || { rm -f -- "$tmp"; return 1; }; fi
     vw_atomic_replace "$tmp" "$STATE_DIR/last-result.env" || { rm -f -- "$tmp"; return 1; }
@@ -290,6 +290,7 @@ on_exit() {
   local rc=$?
   trap - EXIT
   trap '' INT TERM HUP
+  set +e
   if [[ "$STOPPED" == 1 || "${VW_CONTAINER_STOPPED_BY_HELPER:-0}" == 1 ]]; then
     CONTAINER="${VW_DETECTED_CONTAINER:-$CONTAINER}"
     echo "CRITICAL: attempting to restart Vaultwarden after backup error..."
@@ -321,11 +322,22 @@ on_exit() {
     fi
   fi
   if [[ -n "${VW_PERF_DOWNTIME_START_MS:-}" ]]; then vw_perf_downtime_end aggregate; fi
-  [[ -n "${TMP_ROOT:-}" && -d "$TMP_ROOT" ]] && rm -rf -- "$TMP_ROOT"
-  [[ -n "${VALIDATE_DIR:-}" && -d "$VALIDATE_DIR" ]] && rm -rf -- "$VALIDATE_DIR"
-  [[ -n "${ONLINE_DIR:-}" && -d "$ONLINE_DIR" ]] && rm -rf -- "$ONLINE_DIR"
-  if [[ "${VW_PERF_STARTED:-0}" == 1 && "${VW_PERF_FINISHED:-0}" != 1 ]]; then
-    if (( rc == 0 )); then vw_perf_finish success; else vw_perf_finish failed; fi
+  local directory
+  for directory in "${TMP_ROOT:-}" "${VALIDATE_DIR:-}" "${ONLINE_DIR:-}"; do
+    if [[ -n "$directory" && -d "$directory" ]] && ! rm -rf -- "$directory"; then
+      echo "ERROR: Could not remove backup temporary directory: $directory"
+      FAILURE_REASON="${FAILURE_REASON:-} temporary directory cleanup failed"
+      rc=1
+    fi
+  done
+  if (( rc == 0 )); then
+    if [[ "${FINAL_STATUS:-failed}" != success ]]; then
+      FAILURE_REASON="backup ended before all verification steps completed"
+      rc=1
+    elif ! write_result success "uploaded and $REQUESTED_TARGET remote verified"; then
+      FAILURE_REASON="could not persist successful backup result"
+      rc=1
+    fi
   fi
   if (( rc != 0 )); then
     if [[ "${SNAPSHOT_CREATED:-false}" != true && "${OUTPUT_CREATED:-false}" == true ]]; then
@@ -341,8 +353,14 @@ on_exit() {
     FAILURE_REASON="${FAILURE_REASON:-exit code $rc}"
     write_result failed "$FAILURE_REASON" || echo "ERROR: Could not write final run result."
     vw_notify failure "Vaultwarden backup FAILED on $(hostname): $FAILURE_REASON. See /var/log/vaultwarden-backup.log." || true
-  elif [[ "${FINAL_STATUS:-failed}" == success ]]; then
-    write_result success "uploaded and $REQUESTED_TARGET remote verified" || echo "ERROR: Could not write final run result."
+  else
+    echo "$SUMMARY"
+    echo "Manifest: $MANIFEST_FILENAME"
+    echo "Finished: $(date '+%F %T %Z')"
+    vw_notify success "$SUMMARY" || true
+  fi
+  if [[ "${VW_PERF_STARTED:-0}" == 1 && "${VW_PERF_FINISHED:-0}" != 1 ]]; then
+    if (( rc == 0 )); then vw_perf_finish success; else vw_perf_finish failed; fi
   fi
   check_backup_ages || echo "WARNING: backup age checks did not complete."
   echo "===== Backup finished with exit code $rc ====="
@@ -604,16 +622,13 @@ vw_perf_stage_begin "snapshot_tar_age"
 echo "Creating encrypted complete /data snapshot..."
 OUTPUT_CREATED=true
 create_encrypted_snapshot() {
-  local -a pipe_status
-  set +e
+  local -a pipe_status=(0 0) tar_args=(--numeric-owner)
   if [[ "$SNAPSHOT_MODE" == online ]]; then
-    vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" tar --numeric-owner --exclude='./db.sqlite3' --exclude='./db.sqlite3-*' -czpf - -C "$DATA_DIR" . -C "$SNAPSHOT_SOURCE" db.sqlite3 | vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" age -r "$AGE_RECIPIENT" -o "$OUTPUT"
-    pipe_status=("${PIPESTATUS[@]}")
-  else
-    vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" tar --numeric-owner -czpf - -C "$DATA_DIR" . | vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" age -r "$AGE_RECIPIENT" -o "$OUTPUT"
-    pipe_status=("${PIPESTATUS[@]}")
+    tar_args+=(--exclude='./db.sqlite3' --exclude='./db.sqlite3-*')
   fi
-  set -e
+  tar_args+=(-czpf - -C "$DATA_DIR" .)
+  [[ "$SNAPSHOT_MODE" != online ]] || tar_args+=(-C "$SNAPSHOT_SOURCE" db.sqlite3)
+  vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" tar "${tar_args[@]}" | vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" age -r "$AGE_RECIPIENT" -o "$OUTPUT" || pipe_status=("${PIPESTATUS[@]}")
   SNAPSHOT_TAR_RC="${pipe_status[0]:-1}"
   SNAPSHOT_AGE_RC="${pipe_status[1]:-1}"
   [[ "$SNAPSHOT_TAR_RC" == 0 && "$SNAPSHOT_AGE_RC" == 0 ]]
@@ -629,7 +644,7 @@ while ! create_encrypted_snapshot; do
       snapshot_attempt=$((snapshot_attempt + 1))
       continue
     fi
-    FAILURE_REASON="online snapshot failed twice because files under /data changed during tar (exit 1); online mode only guarantees the database, set SNAPSHOT_MODE=stop in menu [21] for a consistent snapshot"
+    FAILURE_REASON="online snapshot failed twice because files under /data changed during tar (exit 1); online mode only guarantees the database, set SNAPSHOT_MODE=stop in the backup policy menu for a consistent snapshot"
   elif [[ "$SNAPSHOT_TAR_RC" != 0 ]]; then
     FAILURE_REASON="tar failed while creating the /data snapshot (exit $SNAPSHOT_TAR_RC)"
   else
@@ -804,8 +819,3 @@ VW_PERF_ARTIFACT_BYTES="$SIZE_BYTES"
 
 FINAL_STATUS="success"; FAILURE_REASON=""
 SUMMARY="Vaultwarden backup SUCCESS on $(hostname). Container: $CONTAINER. File: $FILENAME. Size: $(vw_format_bytes "$SIZE_BYTES"). Target=$REQUESTED_TARGET GitHub=$REMOTE_VERIFIED_GITHUB WebDAV=$REMOTE_VERIFIED_WEBDAV."
-echo "$SUMMARY"
-echo "Manifest: $MANIFEST_FILENAME"
-echo "Finished: $(date '+%F %T %Z')"
-echo "===== Backup finished successfully ====="
-vw_notify success "$SUMMARY" || true

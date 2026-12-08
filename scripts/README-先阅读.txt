@@ -1,4 +1,4 @@
-Vaultwarden Backup Manager v1.7.2
+Vaultwarden Backup Manager v1.7.3
 =======================================
 
 适用环境
@@ -38,37 +38,38 @@ Vaultwarden Backup Manager v1.7.2
 
 04 · 存储与保留
   [10] 历史备份文件管理（GitHub / 本地 / WebDAV）
-    [12] 配置 WebDAV 连接（WebDAV）
-  [13] 上传 / 补传 WebDAV 备份（WebDAV）
+  [11] 配置 WebDAV 连接（WebDAV）
+  [12] 上传 / 补传 WebDAV 备份（WebDAV）
 
 05 · 自动化与安全
-  [14] 安装 / 修改自动备份（GitHub / WebDAV / 双目标）
-  [15] 查看定时任务状态
-  [16] 暂停自动备份
-  [17] 恢复自动备份
-  [18] 配置通知与告警
-  [19] 更新前备份保护
+  [13] 安装 / 修改自动备份（GitHub / WebDAV / 双目标）
+  [14] 查看定时任务状态
+  [15] 暂停自动备份
+  [16] 恢复自动备份
+  [17] 配置通知与告警
+  [18] 更新前备份保护
 
 06 · 系统维护
-  [20] 生成系统诊断报告
-  [21] 配置备份策略
-  [22] 同步已安装后台脚本
-  [23] 检查 / 更新项目源码并同步后台脚本
-  [24] 卸载备份管理器（按类别选择保留或删除）
+  [19] 生成系统诊断报告
+  [20] 配置备份策略
+  [21] 同步已安装后台脚本
+  [22] 检查 / 更新项目源码并同步后台脚本
+  [23] 卸载备份管理器（按类别选择保留或删除）
 
 [00] 退出
 
 备份、验证与恢复
 ----------------
-备份整个 /data，包括 SQLite、WAL/SHM、附件、Send 文件、config.json 和 RSA 密钥（存在时）。默认在停止容器期间创建一致快照；也可在 [21] 启用 online 模式。
+备份整个 /data，包括 SQLite、WAL/SHM、附件、Send 文件、config.json 和 RSA 密钥（存在时）。默认在停止容器期间创建一致快照；也可在“配置备份策略”([20]) 启用 online 模式。
 
-每次备份生成：
-  vw-YYYYMMDD-HHMMSS.tar.gz.age
-  vw-YYYYMMDD-HHMMSS.tar.gz.age.sha256
-  vw-YYYYMMDD-HHMMSS.tar.gz.age.sha256.sig
-  vw-YYYYMMDD-HHMMSS.manifest.json.age
-  vw-YYYYMMDD-HHMMSS.manifest.json.age.sha256
-  vw-YYYYMMDD-HHMMSS.manifest.json.age.sha256.sig
+每次常规备份生成独立目录，保存以下六个文件（旧平铺布局仍可读取）：
+  vw-YYYYMMDD-HHMMSS/
+    vw-YYYYMMDD-HHMMSS.tar.gz.age
+    vw-YYYYMMDD-HHMMSS.tar.gz.age.sha256
+    vw-YYYYMMDD-HHMMSS.tar.gz.age.sha256.sig
+    vw-YYYYMMDD-HHMMSS.manifest.json.age
+    vw-YYYYMMDD-HHMMSS.manifest.json.age.sha256
+    vw-YYYYMMDD-HHMMSS.manifest.json.age.sha256.sig
 
 恢复前生成的 pre-restore-*.tar.gz.age 是当前生产数据的加密回滚快照，不替代常规备份。[05] 使用离线 age 私钥验证，[08] 恢复生产数据，[09] 使用隔离临时容器演练。验证、正式恢复和演练的明文暂存目录必须位于 /dev/shm tmpfs；在线备份的 SQLite 副本也使用该目录。不可用或空间不足时停止操作。tmpfs 可能换出到 swap，敏感环境须禁用 swap 或使用加密 swap。
 
@@ -76,7 +77,7 @@ Vaultwarden Backup Manager v1.7.2
 
 自动备份
 --------
-推荐使用 Ubuntu/Debian 的 systemd timer，不依赖 1Panel 计划任务或 cron。先手动备份并验证，再在 [14] 安装或修改计划；[15] 查看状态，[16] 暂停，[17] 恢复。默认每天 VPS 本地时间 05:20，Persistent=true 支持错过计划后补执行。
+推荐使用 Ubuntu/Debian 的 systemd timer，不依赖 1Panel 计划任务或 cron。先手动备份并验证，再在 [13] 安装或修改计划；[14] 查看状态，[15] 暂停，[16] 恢复。默认每天 VPS 本地时间 05:20，Persistent=true 支持错过计划后补执行。
 
 常用命令：
   systemctl list-timers --all | grep vw-backup
@@ -100,7 +101,9 @@ Vaultwarden Backup Manager v1.7.2
 - vw-common.sh：容器发现、配置保存、通知与公共函数。
 - vw-backup.sh：systemd 和手动调用的非交互备份工作器。
 - vw-restore-prepare.sh：SHA256、签名、age 解密、tar 安全检查和 SQLite 暂存验证。
-- vw-storage.py：签名、WebDAV、本地保留和备份组管理。
+- vw-storage.py：可信加载入口，连同九个 vw_storage_*.py 模块处理签名、WebDAV、本地保留和备份组管理。
 - vw-manifest.py：创建脱敏部署清单。
 - vw-diagnose.sh：生成脱敏诊断报告。
 - backup.conf.example：配置字段示例。
+
+从旧版本升级请更新整个项目，再按功能名称选择“同步已安装后台脚本”（新版 [21]，v1.7.2 旧版 [22]）。不要只复制入口文件。菜单 [01]–[23] 按注册表顺序自动编号；backup、verify、restore、drill、status、uninstall 等 vbm 命令别名不受菜单重排影响。

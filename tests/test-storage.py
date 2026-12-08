@@ -17,7 +17,7 @@ import time
 import unittest
 import urllib.parse
 import xml.etree.ElementTree as ET
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -28,6 +28,7 @@ import vw_storage_layout as storage_layout
 import vw_storage_retention as storage_retention
 import vw_storage_signing as storage_signing
 import vw_storage_types as storage_types
+import vw_storage_transport as storage_transport
 import vw_storage_webdav as storage_webdav
 NAME = "vw-20261122-131632.tar.gz.age"
 ROLLBACK = "pre-restore-20261122-131927-1244301.tar.gz.age"
@@ -207,7 +208,7 @@ class DAVHandler(http.server.BaseHTTPRequestHandler):
             return
         name = urllib.parse.unquote(self.path).removeprefix(self.server.base)
         if self.server.redirect:
-            self.send_response(302)
+            self.send_response(302 if self.server.redirect is True else self.server.redirect)
             self.send_header("Location", "https://evil.invalid/secret")
             self.end_headers()
             return
@@ -790,6 +791,68 @@ class WebDAVTests(unittest.TestCase):
         self.server.files[NAME + ".keep"] = b"stale keep marker"
         self.assertEqual(self.client.list_details(), [])
 
+    def test_failed_keep_properties_stop_listing_and_deletion(self):
+        payload = (
+            '<d:multistatus xmlns:d="DAV:"><d:response><d:href>' + self.server.base + NAME + '.keep</d:href>'
+            '<d:propstat><d:status>HTTP/1.1 403 Forbidden</d:status><d:prop><d:resourcetype/></d:prop>'
+            '</d:propstat></d:response></d:multistatus>'
+        ).encode()
+        with patch.object(self.client, "small_request", return_value=payload) as request:
+            with self.assertRaisesRegex(ValueError, "属性不完整"):
+                self.client.delete_remote(NAME)
+        self.assertEqual([call.args[0] for call in request.call_args_list], ["PROPFIND"])
+
+    def test_collection_validation_requires_successful_self_response(self):
+        payload = (
+            '<d:multistatus xmlns:d="DAV:"><d:response><d:href>' + self.server.base + '</d:href>'
+            '<d:propstat><d:status>HTTP/1.1 403 Forbidden</d:status><d:prop><d:resourcetype><d:collection/>'
+            '</d:resourcetype></d:prop></d:propstat></d:response></d:multistatus>'
+        ).encode()
+        with patch.object(self.client, "small_request", return_value=payload):
+            with self.assertRaisesRegex(ValueError, "不是集合"):
+                self.client.ensure_directory()
+        for payload in (b'<d:error xmlns:d="DAV:"/>', b'<!DOCTYPE test><d:multistatus xmlns:d="DAV:"/>'):
+            with patch.object(self.client, "small_request", return_value=payload):
+                with self.assertRaises(ValueError):
+                    self.client.list_members()
+
+    def test_listing_combines_properties_across_successful_propstats(self):
+        payload = (
+            '<d:multistatus xmlns:d="DAV:"><d:response><d:href>' + self.server.base + NAME + '</d:href>'
+            '<d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:resourcetype/></d:prop></d:propstat>'
+            '<d:propstat><d:status>HTTP/1.1 200 OK</d:status><d:prop><d:getcontentlength>42</d:getcontentlength>'
+            '</d:prop></d:propstat></d:response></d:multistatus>'
+        ).encode()
+        with patch.object(self.client, "small_request", return_value=payload):
+            self.assertEqual(self.client.directory_members(include_size=True), {NAME: (None, 42)})
+
+    def test_atomic_upload_closes_failed_response_and_cleans_only_created_temp(self):
+        response, connection = Mock(), Mock()
+        response.read.side_effect = OSError("read failed")
+        with patch.object(self.client, "request", return_value=(connection, response)), patch.object(self.client, "small_request") as cleanup:
+            with self.assertRaisesRegex(OSError, "read failed"):
+                self.client.upload_bytes(NAME + ".keep", b"keep")
+            connection.close.assert_called_once()
+            self.assertEqual(cleanup.call_count, 1)
+            self.assertEqual(cleanup.call_args.args[0], "DELETE")
+        with patch.object(self.client, "request", side_effect=storage_types.WebDAVStatusError("PUT", 412)), patch.object(self.client, "small_request") as cleanup:
+            with self.assertRaises(storage_types.WebDAVStatusError):
+                self.client.upload_bytes(NAME + ".keep", b"keep")
+            cleanup.assert_not_called()
+
+    def test_keep_publication_checks_both_temporary_and_final_content(self):
+        marker = NAME + ".keep"
+        self.server.corrupt = True
+        with self.assertRaisesRegex(ValueError, "不匹配"):
+            self.client.upload_bytes(marker, b"keep")
+        self.assertEqual(self.server.files, {})
+        self.server.corrupt = False
+        self.client.upload_bytes(marker, b"keep")
+        self.client.upload_bytes(marker, b"keep")
+        with self.assertRaises(storage_types.WebDAVStatusError):
+            self.client.upload_bytes(marker, b"changed")
+        self.assertEqual(self.server.files, {marker: b"keep"})
+
     def test_upload_from_cli_and_private_configuration(self):
         config_path = self.directory / "webdav.json"
         config_path.write_text(json.dumps(self.config), encoding="utf-8")
@@ -945,6 +1008,47 @@ class WebDAVTests(unittest.TestCase):
             self.client.download(NAME, destination)
         self.assertEqual(list(destination.iterdir()), [])
 
+    def test_download_preserves_files_created_after_empty_directory_check(self):
+        self.client.upload(self.archive)
+        original_request = self.client.request
+        for conflict in (NAME, NAME + ".sha256", NAME + ".sha256.sig"):
+            self.server.files[self.remote_key(NAME, NAME + ".sha256.sig")] = b"signature"
+            destination = self.directory / ("race-" + conflict)
+            destination.mkdir()
+            target = destination / conflict
+            def conflicting_request(method, name="", *args, **kwargs):
+                if method == "GET" and name == self.remote_key(NAME):
+                    target.write_bytes(b"preserve concurrent file")
+                return original_request(method, name, *args, **kwargs)
+            with patch.object(self.client, "request", side_effect=conflicting_request):
+                with self.assertRaises(FileExistsError):
+                    self.client.download(NAME, destination)
+            self.assertEqual(list(destination.iterdir()), [target])
+            self.assertEqual(target.read_bytes(), b"preserve concurrent file")
+
+    def test_stream_download_enforces_space_without_content_length(self):
+        self.client.upload(self.archive)
+        response, connection = Mock(), Mock()
+        response.getheader.return_value = None
+        response.read.side_effect = [PAYLOAD, b""]
+        destination = self.directory / "space-limited"
+        destination.mkdir()
+        with patch.object(self.client, "request", return_value=(connection, response)), patch.object(storage_transport.shutil, "disk_usage", return_value=Mock(free=1)):
+            with self.assertRaisesRegex(ValueError, "剩余空间不足"):
+                self.client.download_file(self.remote_key(NAME), destination / NAME, hashlib.sha256(PAYLOAD).hexdigest(), 0)
+        self.assertEqual(list(destination.iterdir()), [])
+        connection.close.assert_called_once()
+
+    def test_checksum_matching_non_age_payload_is_rejected_and_cleaned(self):
+        self.client.upload(self.archive)
+        payload = b"not an age file"
+        self.server.files[self.remote_key(NAME)] = payload
+        self.server.files[self.remote_key(NAME, NAME + ".sha256")] = hashlib.sha256(payload).hexdigest().encode() + b"  " + NAME.encode() + b"\n"
+        destination = self.directory / "bad-age-header"
+        with self.assertRaisesRegex(ValueError, "age 文件头"):
+            self.client.download(NAME, destination)
+        self.assertEqual(list(destination.iterdir()), [])
+
     def test_download_rejects_malicious_checksum_and_existing_directory(self):
         self.client.upload(self.archive)
         with self.assertRaisesRegex(ValueError, "为空"):
@@ -954,10 +1058,13 @@ class WebDAVTests(unittest.TestCase):
             self.client.download(NAME, self.directory / "download")
 
     def test_redirects_and_insecure_remote_urls_are_rejected(self):
-        self.server.redirect = True
-        with self.assertRaisesRegex(ValueError, "302"):
-            self.client.remote_digest(NAME)
-        for url in ("http://example.com/backups/", "https://user@example.com/", "https://example.com/../root", "https://example.com/?token=hidden"):
+        for status in (301, 302, 307, 308):
+            self.server.redirect = status
+            self.server.requests.clear()
+            with self.assertRaisesRegex(ValueError, str(status)):
+                self.client.remote_digest(NAME)
+            self.assertEqual(len(self.server.requests), 1)
+        for url in ("http://example.com/backups/", "https://user@example.com/", "https://example.com/../root", "https://example.com/?token=hidden", "https://example.com/\nroot", "https://example.com:0/", "https://example.com:70000/"):
             with self.assertRaises(ValueError):
                 storage_webdav.WebDAV(dict(self.config, url=url))
 

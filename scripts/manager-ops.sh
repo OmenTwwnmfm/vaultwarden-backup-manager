@@ -86,7 +86,7 @@ generate_diagnostics() {
   elif [[ -f /usr/local/sbin/vw-diagnose.sh ]]; then
     diagnostic_script="/usr/local/sbin/vw-diagnose.sh"
   else
-    err "找不到诊断脚本。请从完整项目目录运行，或先选择菜单 [22] 同步后台脚本。"
+    err "找不到诊断脚本。请从完整项目目录运行，或先选择【同步已安装后台脚本】。"
     return 1
   fi
 
@@ -113,10 +113,10 @@ generate_diagnostics() {
 performance_monitor() {
   local tool="$SCRIPT_DIR/vw-performance.py" choice run_id perf_file="/var/lib/vaultwarden-backup/performance.tsv"
   [[ -f "$tool" ]] || tool="/usr/local/libexec/vw-performance.py"
-  [[ -f "$tool" ]] || { err "找不到性能分析工具，请从项目目录运行菜单 [22]。"; pause; return 1; }
+  [[ -f "$tool" ]] || { err "找不到性能分析工具，请从项目目录运行【同步已安装后台脚本】。"; pause; return 1; }
   if [[ ! -f "$perf_file" ]]; then
     warn "尚未找到性能记录文件：$perf_file"
-    echo "systemd 自动备份使用系统安装版 worker，更新项目后请执行菜单 [22] 同步。"
+    echo "systemd 自动备份使用系统安装版 worker，更新项目后请执行【同步已安装后台脚本】。"
     echo "完成一次成功或失败的手动备份/恢复后，再返回此处查看性能记录。"
     pause
     return 0

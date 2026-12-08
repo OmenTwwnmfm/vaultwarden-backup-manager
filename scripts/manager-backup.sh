@@ -16,7 +16,7 @@ run_backup_now() {
   [[ -f "$SCRIPT_DIR/vw-backup.sh" ]] && worker="$SCRIPT_DIR/vw-backup.sh"
   [[ -f "$SCRIPT_DIR/vw-common.sh" ]] && common_lib="$SCRIPT_DIR/vw-common.sh"
   [[ -f "$SCRIPT_DIR/vw-manifest.py" ]] && manifest_tool="$SCRIPT_DIR/vw-manifest.py"
-  [[ -f "$worker" ]] || { err "找不到备份脚本：$worker。请先运行菜单 [22] 同步后台脚本。"; return 1; }
+  [[ -f "$worker" ]] || { err "找不到备份脚本：$worker。请先运行【同步已安装后台脚本】。"; return 1; }
   echo "将检测容器、停止服务、完整备份并加密、启动服务并上传到 $target。"
   echo "上次记录容器：$CONTAINER"
   echo "上次记录数据目录：$DATA_DIR"
@@ -90,7 +90,7 @@ validate_backup_target() {
   fi
   if [[ "$target" == webdav || "$target" == both ]]; then
     [[ "$target" != both ]] || webdav_check=location
-    python3 "$STORAGE_TOOL" "$webdav_check" >/dev/null || { err "WebDAV 配置或连接检查失败，请先运行 [12] 检查配置。"; return 1; }
+    python3 "$STORAGE_TOOL" "$webdav_check" >/dev/null || { err "WebDAV 配置或连接检查失败，请先运行【配置 WebDAV 连接】。"; return 1; }
   fi
 }
 

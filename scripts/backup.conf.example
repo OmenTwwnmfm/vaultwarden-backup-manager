@@ -28,7 +28,7 @@ ALERT_MAX_DRILL_AGE_DAYS="90"
 CONTAINER_MATCH=""
 AGE_IDENTITY_DEFAULT="/root/vw-age-identity.txt"
 
-# 自动化：每日 VPS 本地时间 05:20；由菜单 14 安装 systemd timer。
+# 自动化：每日 VPS 本地时间 05:20；由“安装 / 修改自动备份”安装 systemd timer。
 SYSTEMD_TIME="*-*-* 05:20:00"
 BACKUP_FREQUENCY="daily"  # daily / weekly / monthly
 MIN_FREE_MB="512"
@@ -47,6 +47,6 @@ NOTIFY_ON_FAILURE="true"
 NOTIFY_RESTORE_ON_SUCCESS="false"
 NOTIFY_RESTORE_ON_FAILURE="false"
 
-# WebDAV credentials are configured separately by menu 12 in /etc/vaultwarden-webdav.json.
+# WebDAV credentials are configured separately by the WebDAV configuration menu in /etc/vaultwarden-webdav.json.
 # BACKUP_TARGET / PRIMARY_TARGET accepts github, webdav or both.
 # both requires verified uploads to GitHub AND WebDAV from the same snapshot.

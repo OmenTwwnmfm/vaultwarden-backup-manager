@@ -15,6 +15,7 @@ case "${1:-}" in
   ps)
     count=$(cat "$VW_TEST_COUNT")
     for ((index=1; index<=count; index++)); do printf 'id%s\n' "$index"; done
+    [[ "${VW_TEST_PS_FAIL:-0}" == 0 ]]
     ;;
   inspect)
     if [[ "${2:-}" == -f ]]; then
@@ -66,6 +67,16 @@ if VW_TEST_MOUNTS="$nested_mounts" vw_ensure_target_stopped container1 "$TMP/dat
 fi
 if VW_TEST_MOUNTS='[]' vw_ensure_target_stopped container1 "$TMP/data" 1; then
   echo "FAIL: missing /data mount was accepted" >&2
+  exit 1
+fi
+[[ "$(cat "$VW_TEST_STATE")" == running && "$VW_CONTAINER_STOPPED_BY_HELPER" == 0 ]]
+
+if VW_TEST_PS_FAIL=1 vw_ensure_target_stopped container1 "$TMP/data" 1; then
+  echo 'FAIL: partial docker ps output was accepted by the stop guard' >&2
+  exit 1
+fi
+if VW_TEST_PS_FAIL=1 vw_find_target container1 "$TMP/data" true; then
+  echo 'FAIL: partial docker ps output was accepted by discovery' >&2
   exit 1
 fi
 [[ "$(cat "$VW_TEST_STATE")" == running && "$VW_CONTAINER_STOPPED_BY_HELPER" == 0 ]]

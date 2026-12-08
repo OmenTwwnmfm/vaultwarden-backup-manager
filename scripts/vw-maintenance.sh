@@ -38,7 +38,7 @@ check_for_project_updates() {
     esac
   done
   git -C "$project_root" merge --ff-only "$target_commit" || return 1
-  install_helper_scripts || warn "请使用菜单 [22] 重试同步后台脚本。"
+  install_helper_scripts || warn "请使用【同步已安装后台脚本】重试。"
   exec env VBM_SKIP_UPDATE_CHECK=1 VBM_PROJECT_ROOT="$project_root" bash "$project_root/run.sh"
 }
 
@@ -122,6 +122,6 @@ warn_if_helpers_stale() {
     check_helper "$SCRIPT_DIR/$module" "/usr/local/libexec/$module"
   done
   if ((${#mismatched[@]})); then
-    warn "后台脚本与当前源码不同：${mismatched[*]}；请使用菜单 [22] 同步。"
+    warn "后台脚本与当前源码不同：${mismatched[*]}；请使用【同步已安装后台脚本】。"
   fi
 }

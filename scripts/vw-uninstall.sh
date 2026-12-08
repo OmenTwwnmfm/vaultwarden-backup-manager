@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-VBM_UNINSTALL_STORAGE_MODULES=(vw_storage_types.py vw_storage_layout.py vw_storage_integrity.py vw_storage_signing.py vw_storage_retention.py vw_storage_webdav.py vw_storage_config.py vw_storage_cli.py)
+VBM_UNINSTALL_STORAGE_MODULES=(vw_storage_types.py vw_storage_layout.py vw_storage_integrity.py vw_storage_signing.py vw_storage_retention.py vw_storage_transport.py vw_storage_webdav.py vw_storage_config.py vw_storage_cli.py)
 
 vbm_uninstall_ask() {
   local destination="$1" label="$2" description="$3" uninstall_answer
@@ -214,7 +214,7 @@ vbm_uninstall_main() (
   local -a labels=('自动化配置' '已安装命令与后台程序' '备份配置与 WebDAV 凭据' '全部本地备份' 'GitHub 本地工作目录' 'age 恢复私钥' 'GitHub 专用 SSH 密钥' '独立备份签名密钥与信任名单' '日志、运行状态与诊断报告' '项目源码')
   local -a descriptions=(
     '删除 /etc/systemd/system/vw-backup.service、/etc/systemd/system/vw-backup.timer、/etc/logrotate.d/vaultwarden-backup；自动备份与日志轮转将不可用。'
-    '删除 /usr/local/bin/vbm、指向它的 /usr/bin/vbm、/usr/local/sbin/vw-backup.sh、vw-restore-prepare.sh、vw-diagnose.sh、vw-manager.sh、vw-uninstall.sh，以及 /usr/local/libexec/ 下的 vw-common.sh、vw-maintenance.sh、vw-archive-check.py、vw-manifest.py、vw-performance.py、vw-storage.py、八个 vw_storage_*.py 和七个 manager-*.sh 模块；需重新安装才能使用这些命令。'
+    '删除 /usr/local/bin/vbm、指向它的 /usr/bin/vbm、/usr/local/sbin/vw-backup.sh、vw-restore-prepare.sh、vw-diagnose.sh、vw-manager.sh、vw-uninstall.sh，以及 /usr/local/libexec/ 下的 vw-common.sh、vw-maintenance.sh、vw-archive-check.py、vw-manifest.py、vw-performance.py、vw-storage.py、全部 vw_storage_*.py 和 manager-*.sh 模块；需重新安装才能使用这些命令。'
     '删除 /etc/vaultwarden-backup.conf 和 /etc/vaultwarden-webdav.json；请先安全保存 age 公钥、仓库地址和所需凭据，之后必须重新配置。'
     "$VBM_UNINSTALL_BACKUP_DIR：删除所有本地密文、清单、校验、签名、.keep、恢复前快照和未上传备份；请先验证远端或离线副本。"
     "$VBM_UNINSTALL_REPO_DIR：删除整个本地 Git 工作树和历史（含未推送文件）；不会删除 GitHub 远端仓库。"

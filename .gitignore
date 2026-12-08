@@ -47,3 +47,7 @@ __pycache__/
 # Runtime performance history (never commit server telemetry)
 performance.tsv
 *.csv
+/.vbm*/
+*[Tt][Oo][Dd][Oo]*.md
+docs/*验收*.md
+*acceptance*.md

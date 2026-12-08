@@ -14,7 +14,17 @@ VW_TEST_REAL_TAR="$(command -v tar)"
 export VW_TEST_REAL_TAR
 
 cat > "$TMP/common.sh" <<'COMMON'
-vw_atomic_replace() { mv -- "$1" "$2"; }
+vw_atomic_replace() {
+  if [[ "${VW_TEST_RESULT_FAIL:-0}" == 1 ]] && grep -Fxq 'STATUS=success' "$1"; then return 1; fi
+  mv -- "$1" "$2"
+}
+rm() {
+  local argument
+  for argument in "$@"; do
+    if [[ "${VW_TEST_CLEANUP_FAIL:-0}" == 1 && "$argument" == "$VW_TEST_ROOT"/work.* ]]; then return 1; fi
+  done
+  command rm "$@"
+}
 vw_require_secure_config() { return 0; }
 vw_save_config() { return 0; }
 vw_update_config_values() { return 0; }
@@ -50,6 +60,7 @@ cat > "$TMP/bin/age" <<'AGE'
 [[ "$1" == -r && "$3" == -o ]] || exit 1
 printf 'age-encryption.org/v1\n' > "$4"
 if [[ $# == 5 ]]; then cat "$5" >> "$4"; else cat >> "$4"; fi
+exit "${VW_TEST_AGE_FAIL:-0}"
 AGE
 cat > "$TMP/bin/tar" <<'TAR'
 #!/usr/bin/env bash
@@ -146,6 +157,13 @@ grep -Fq 'SNAPSHOT_MODE=stop' "$TMP/online-fail/state/last-result.env" || fail "
 [[ -z "$(find "$TMP/online-fail/backups" -name 'vw-*.tar.gz.age' -print)" ]] || fail "incomplete online archive was kept"
 rm -f "$TMP/tar-count"
 
+write_config age-fail 'SNAPSHOT_MODE=online'
+LOG="$TMP/age-fail/log"
+if VW_TEST_AGE_FAIL=2 run_worker age-fail webdav age-fail; then fail 'age failure was accepted'; fi
+grep -Fq 'age encryption of the /data snapshot failed' "$LOG" || fail 'age failure reason was lost'
+if grep -Fq 'retrying once' "$LOG"; then fail 'age failure was retried as tar file change'; fi
+[[ -z "$(find "$TMP/age-fail/backups" -name 'vw-*.tar.gz.age' -print)" ]] || fail 'incomplete age output was kept'
+
 # 3. GitHub primary: an archive larger than MAX_FILE_MIB is never queued for retry.
 write_config oversize 'BACKUP_TARGET=github' 'MAX_FILE_MIB=1' 'GITHUB_BRANCH=main' \
   "GITHUB_REPO=git@github.com:example/backups.git" "GITHUB_SSH_KEY=$TMP/oversize/key"
@@ -178,6 +196,21 @@ run_worker alerts webdav alerts-3 || fail "recovery run failed"
 grep -Fq 'INFO: alert already sent within the last 24 hours' "$TMP/alerts/log" || fail "suppression was not logged"
 unset VW_EXECUTION_MODE
 
+for failure in RESULT CLEANUP; do
+  name="finalize-${failure,,}"
+  write_config "$name" 'BACKUP_TARGET=webdav'
+  LOG="$TMP/$name/log"
+  : > "$TMP/notifications"
+  export "VW_TEST_${failure}_FAIL=1"
+  if run_worker "$name" webdav "$name"; then fail "$failure failure was reported as success"; fi
+  unset "VW_TEST_${failure}_FAIL"
+  grep -Fxq 'STATUS=failed' "$TMP/$name/state/last-result.env" || fail "$failure failure has no final result"
+  grep -Fxq 'REMOTE_VERIFIED=true' "$TMP/$name/state/last-result.env" || fail "$failure failure lost remote verification"
+  grep -Fq 'backup FAILED' "$TMP/notifications" || fail "$failure failure did not notify"
+  if grep -Fq 'backup SUCCESS' "$TMP/notifications"; then fail "$failure failure sent a success notification"; fi
+  compgen -G "$TMP/$name/backups/vw-*/vw-*.tar.gz.age" >/dev/null || fail "$failure failure removed verified ciphertext"
+done
+
 for blocked in sqlite tar start; do
   write_config "timeout-$blocked" 'DOCKER_TIMEOUT_SECONDS=1' 'SQLITE_TIMEOUT_SECONDS=1' 'SNAPSHOT_TIMEOUT_SECONDS=1'
   LOG="$TMP/timeout-$blocked/log"
@@ -191,4 +224,4 @@ for blocked in sqlite tar start; do
   fi
 done
 
-echo "PASS: online tar retry, GitHub oversize rejection, and deduplicated post-run alerts"
+echo "PASS: online tar retry, GitHub oversize rejection, post-run alerts, and fail-closed finalization"

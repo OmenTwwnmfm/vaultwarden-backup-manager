@@ -551,7 +551,7 @@ verify_github_backup() (
   trap 'exit 129' HUP
   require_root
   load_config || return 1
-  [[ -x "$RESTORE_SCRIPT" ]] || { err "恢复准备脚本尚未安装，请先运行菜单 [22] 同步后台脚本。"; return 1; }
+  [[ -x "$RESTORE_SCRIPT" ]] || { err "恢复准备脚本尚未安装，请先运行【同步已安装后台脚本】。"; return 1; }
   command -v sqlite3 >/dev/null 2>&1 || { err "恢复验证需要 sqlite3 执行数据库完整性检查。请先安装依赖。"; return 1; }
   mkdir -p -- "$(dirname -- "${BACKUP_LOCK_FILE:-/run/lock/vaultwarden-backup.lock}")"
   exec 8>"${BACKUP_LOCK_FILE:-/run/lock/vaultwarden-backup.lock}"
@@ -630,7 +630,7 @@ restore_rehearsal() (
   require_root
   require_docker || return 1
   load_config || return 1
-  [[ -x "$RESTORE_SCRIPT" ]] || { err "恢复准备脚本未安装，请先运行菜单 [22]。"; return 1; }
+  [[ -x "$RESTORE_SCRIPT" ]] || { err "恢复准备脚本未安装，请先运行【同步已安装后台脚本】。"; return 1; }
   if ! vw_find_target "$CONTAINER" "$DATA_DIR" true; then
     err "无法确认生产 Vaultwarden 容器和 /data 路径。恢复演练停止。"
     return 1

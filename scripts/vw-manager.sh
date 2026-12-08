@@ -5,8 +5,8 @@ set -Eeuo pipefail
 umask 077
 unset VW_CONFIG_FILE VW_LOG_FILE VW_LOCK_FILE VW_STATE_DIR VW_COMMON_LIB VW_MANIFEST_TOOL VW_ARCHIVE_CHECK_TOOL VW_MIN_FREE_MB VW_PERF_FILE VW_PERF_LOCK_FILE VW_DIAG_REPORT_DIR VW_WEBDAV_CONFIG_FILE
 
-VERSION="1.7.2"
-VERSION_UPDATED_AT="2026/12/07 21:56"
+VERSION="1.7.3"
+VERSION_UPDATED_AT="2026/12/08 19:30"
 # shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
 CONFIG_FILE="/etc/vaultwarden-backup.conf"
 # shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
@@ -68,26 +68,65 @@ NC='\033[0m'
 # Manager modules live next to vw-common.sh: scripts/ in a checkout, /usr/local/libexec when installed.
 MANAGER_MODULES=(manager-ops.sh manager-systemd.sh manager-github.sh manager-config.sh manager-backup.sh manager-ui.sh manager-restore.sh)
 # shellcheck disable=SC2034 # read by installer and staleness modules
-STORAGE_MODULES=(vw_storage_types.py vw_storage_layout.py vw_storage_integrity.py vw_storage_signing.py vw_storage_retention.py vw_storage_webdav.py vw_storage_config.py vw_storage_cli.py)
+STORAGE_MODULES=(vw_storage_types.py vw_storage_layout.py vw_storage_integrity.py vw_storage_signing.py vw_storage_retention.py vw_storage_transport.py vw_storage_webdav.py vw_storage_config.py vw_storage_cli.py)
 MANAGER_MODULE_DIR=$(dirname -- "$COMMON_LIB")
 for manager_module in "${MANAGER_MODULES[@]}"; do
   vbm_source_trusted "$MANAGER_MODULE_DIR/$manager_module" || exit 1
 done
 unset manager_module
+main_menu_entries() {
+  cat <<'MENU'
+01 · 快速操作|configure_wizard||error|首次配置 / 重新检测容器与数据目录
+01 · 快速操作|manual_backup_menu||never|立即执行备份（GitHub / WebDAV / 双目标）
+01 · 快速操作|check_configuration||error|检查当前环境与备份状态
+02 · 备份与验证|show_logs||never|查看备份日志
+02 · 备份与验证|verify_github_backup|choose|error|验证历史备份（GitHub / 本地 / WebDAV）
+02 · 备份与验证|view_deployment_manifest||error|查看加密部署清单（GitHub / 本地 / WebDAV）
+02 · 备份与验证|performance_monitor||never|性能监控与执行耗时分析
+03 · 恢复与演练|restore_from_github|choose|error|选择备份并恢复生产数据（GitHub / 本地 / WebDAV）
+03 · 恢复与演练|restore_rehearsal||always|隔离恢复演练（GitHub / 本地 / WebDAV）
+04 · 存储与保留|manage_backup_history||error|历史备份文件管理（GitHub / 本地 / WebDAV）
+04 · 存储与保留|configure_webdav||always|配置 WebDAV 连接（WebDAV）
+04 · 存储与保留|upload_local_webdav||error|上传 / 补传 WebDAV 备份（WebDAV）
+05 · 自动化与安全|install_systemd_timer||error|安装 / 修改自动备份（GitHub / WebDAV / 双目标）
+05 · 自动化与安全|systemd_timer_status||never|查看定时任务状态
+05 · 自动化与安全|pause_systemd_timer||error|暂停自动备份
+05 · 自动化与安全|resume_systemd_timer||error|恢复自动备份
+05 · 自动化与安全|configure_notifications||error|配置通知与告警
+05 · 自动化与安全|preupgrade_backup||error|更新前备份保护
+06 · 系统维护|generate_diagnostics||error|生成系统诊断报告
+06 · 系统维护|configure_backup_policy||error|配置备份策略
+06 · 系统维护|update_installed_scripts||error|同步已安装后台脚本
+06 · 系统维护|check_for_project_updates||always|检查 / 更新项目源码并同步后台脚本
+06 · 系统维护|uninstall_manager||error|卸载备份管理器（按类别选择保留或删除）
+MENU
+}
 
-
-
+run_menu_entry() {
+  local _section handler argument pause_policy _label status=0
+  IFS='|' read -r _section handler argument pause_policy _label <<< "$1"
+  local -a command=("$handler")
+  [[ -z "$argument" ]] || command+=("$argument")
+  "${command[@]}" || status=$?
+  if (( status != 0 )) && [[ "$handler" == check_for_project_updates ]]; then
+    warn "本次未更新项目源码。"
+  fi
+  if [[ "$pause_policy" == always ]] || { [[ "$pause_policy" == error ]] && (( status != 0 )); }; then
+    pause
+  fi
+  return 0
+}
 
 render_main_menu() {
   local timer_status
   timer_status=$(systemctl show vw-backup.timer -p LoadState -p ActiveState 2>/dev/null) || timer_status=""
-  python3 - "$VERSION" "$VERSION_UPDATED_AT" "${BACKUP_TARGET:-}" "$BACKUP_RESULT_FILE" "$timer_status" "${SYSTEMD_TIME:-}" <<'PYMENU'
+  python3 - "$VERSION" "$VERSION_UPDATED_AT" "${BACKUP_TARGET:-}" "$BACKUP_RESULT_FILE" "$timer_status" "${SYSTEMD_TIME:-}" "$(main_menu_entries)" <<'PYMENU'
 from pathlib import Path
 import shlex
 import sys
 import unicodedata
 
-version, updated_at, target, result_path, timer_status, schedule = sys.argv[1:]
+version, updated_at, target, result_path, timer_status, schedule, menu_entries = sys.argv[1:]
 targets = {"github": "GitHub", "webdav": "WebDAV", "both": "GitHub + WebDAV"}
 result = {}
 try:
@@ -162,48 +201,25 @@ status = {"success": "成功", "failed": "失败", "running": "进行中", "skip
 row(f"最近备份：{backup} · {run_target} · {status}" if result else "最近备份：未记录", "center")
 row(f"本地校验：{check_status('LOCAL_VERIFIED')} · 服务恢复：{check_status('SERVICE_RESTORED')} · 远端核验：{check_status('REMOTE_VERIFIED')}", "center")
 sep()
-sections = [
-    ("01 · 快速操作", [
-        "[01] 首次配置 / 重新检测容器与数据目录",
-        "[02] 立即执行备份（GitHub / WebDAV / 双目标）",
-        "[03] 检查当前环境与备份状态"]),
-    ("02 · 备份与验证", [
-        "[04] 查看备份日志",
-        "[05] 验证历史备份（GitHub / 本地 / WebDAV）",
-        "[06] 查看加密部署清单（GitHub / 本地 / WebDAV）",
-        "[07] 性能监控与执行耗时分析"]),
-    ("03 · 恢复与演练", [
-        "[08] 选择备份并恢复生产数据（GitHub / 本地 / WebDAV）",
-        "[09] 隔离恢复演练（GitHub / 本地 / WebDAV）"]),
-    ("04 · 存储与保留", [
-        "[10] 历史备份文件管理（GitHub / 本地 / WebDAV）",
-        "[12] 配置 WebDAV 连接（WebDAV）",
-        "[13] 上传 / 补传 WebDAV 备份（WebDAV）"]),
-    ("05 · 自动化与安全", [
-        "[14] 安装 / 修改自动备份（GitHub / WebDAV / 双目标）",
-        "[15] 查看定时任务状态",
-        "[16] 暂停自动备份",
-        "[17] 恢复自动备份",
-        "[18] 配置通知与告警",
-        "[19] 更新前备份保护"]),
-    ("06 · 系统维护", [
-        "[20] 生成系统诊断报告",
-        "[21] 配置备份策略",
-        "[22] 同步已安装后台脚本",
-        "[23] 检查 / 更新项目源码并同步后台脚本",
-        "[24] 卸载备份管理器（按类别选择保留或删除）"]),
-]
-for title, items in sections:
-    row(title)
-    for item in items:
-        row("    " + item)
-    sep()
+previous_section = None
+for number, entry in enumerate(menu_entries.splitlines(), 1):
+    section, handler, argument, pause_policy, label = entry.split("|", 4)
+    if section != previous_section:
+        if previous_section is not None:
+            sep()
+        row(section)
+        previous_section = section
+    row(f"    [{number:02d}] {label}")
+sep()
 row("[00] 退出")
 print("╰" + "─" * W + "╯")
 PYMENU
 }
 
 main_menu() {
+  local choice number
+  local -a entries
+  mapfile -t entries < <(main_menu_entries)
   require_root
   if [[ "${1:-}" == status ]]; then
     load_config || return 1
@@ -231,34 +247,17 @@ main_menu() {
     clear 2>/dev/null || true
     (load_config >/dev/null 2>&1 || true; render_main_menu)
     warn_if_helpers_stale
-    read -r -p "请选择操作 [00-24]: " choice || exit 0
-    case "$choice" in
-      1|01) configure_wizard || pause ;;
-      2|02) manual_backup_menu || true ;;
-      3|03) check_configuration || pause ;;
-      4|04) show_logs ;;
-      5|05) verify_github_backup choose || pause ;;
-      6|06) view_deployment_manifest || pause ;;
-      7|07) performance_monitor ;;
-      8|08) restore_from_github choose || pause ;;
-      9|09) restore_rehearsal || true; pause ;;
-      10) manage_backup_history || pause ;;
-      12) configure_webdav || true; pause ;;
-      13) upload_local_webdav || pause ;;
-      14) install_systemd_timer || pause ;;
-      15) systemd_timer_status ;;
-      16) pause_systemd_timer || pause ;;
-      17) resume_systemd_timer || pause ;;
-      18) configure_notifications || pause ;;
-      19) preupgrade_backup || pause ;;
-      20) generate_diagnostics || pause ;;
-      21) configure_backup_policy || pause ;;
-      22) update_installed_scripts || pause ;;
-      23) check_for_project_updates || warn "本次未更新项目源码。"; pause ;;
-      24) uninstall_manager || pause ;;
-      0|00) echo "已退出。"; exit 0 ;;
-      *) warn "无效选项，请输入 00-24。"; sleep 1 ;;
-    esac
+    read -r -p "请选择操作 [00-${#entries[@]}]: " choice || exit 0
+    if [[ "$choice" =~ ^[0-9]{1,2}$ ]]; then
+      number=$((10#$choice))
+      if (( number == 0 )); then echo "已退出。"; exit 0; fi
+      if (( number <= ${#entries[@]} )); then
+        run_menu_entry "${entries[number-1]}"
+        continue
+      fi
+    fi
+    warn "无效选项，请输入 00-${#entries[@]}。"
+    sleep 1
   done
 }
 

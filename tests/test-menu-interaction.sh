@@ -9,7 +9,7 @@ source "$ROOT/scripts/manager-ui.sh"
 vw_perf_user_wait_begin() { return 0; }
 vw_perf_user_wait_end() { return 0; }
 
-sed -n '/^show_backup_locations() {/,/^}/p; /^choose_backup_name() {/,/^}/p; /^print_history_actions() {/,/^}/p; /^read_history_action() {/,/^}/p; /^read_history_index() {/,/^}/p; /^confirm_history_action() {/,/^}/p; /^print_history_entry() {/,/^}/p; /^manage_backup_history() {/,/^}/p; /^manage_local_backups() (/,/^)/p; /^manage_history() (/,/^)/p; /^render_main_menu() {/,/^}/p; /^main_menu() {/,/^}/p' "$ROOT/scripts/vw-manager.sh" "$ROOT"/scripts/manager-*.sh > "$TMP/functions.sh"
+sed -n '/^show_backup_locations() {/,/^}/p; /^choose_backup_name() {/,/^}/p; /^print_history_actions() {/,/^}/p; /^read_history_action() {/,/^}/p; /^read_history_index() {/,/^}/p; /^confirm_history_action() {/,/^}/p; /^print_history_entry() {/,/^}/p; /^manage_backup_history() {/,/^}/p; /^manage_local_backups() (/,/^)/p; /^manage_history() (/,/^)/p; /^main_menu_entries() {/,/^}/p; /^run_menu_entry() {/,/^}/p; /^render_main_menu() {/,/^}/p; /^main_menu() {/,/^}/p' "$ROOT/scripts/vw-manager.sh" "$ROOT"/scripts/manager-*.sh > "$TMP/functions.sh"
 source "$TMP/functions.sh"
 
 STORAGE_TOOL=mock-storage-tool
@@ -243,15 +243,55 @@ for rehearsal_status in 0 1; do
   [[ "$(cat "$TMP/events")" == $'clear\nresult\npause\nclear' ]]
 done
 
-dispatch=$(sed -n '/^main_menu() {/,/^}/p' "$ROOT/scripts/vw-manager.sh")
-handlers=(configure_wizard manual_backup_menu check_configuration show_logs verify_github_backup view_deployment_manifest performance_monitor restore_from_github restore_rehearsal manage_backup_history reserved configure_webdav upload_local_webdav install_systemd_timer systemd_timer_status pause_systemd_timer resume_systemd_timer configure_notifications preupgrade_backup generate_diagnostics configure_backup_policy update_installed_scripts check_for_project_updates uninstall_manager)
+mapfile -t entries < <(main_menu_entries)
+handlers=(configure_wizard manual_backup_menu check_configuration show_logs verify_github_backup view_deployment_manifest performance_monitor restore_from_github restore_rehearsal manage_backup_history configure_webdav upload_local_webdav install_systemd_timer systemd_timer_status pause_systemd_timer resume_systemd_timer configure_notifications preupgrade_backup generate_diagnostics configure_backup_policy update_installed_scripts check_for_project_updates uninstall_manager)
+[[ "${#entries[@]}" == "${#handlers[@]}" ]]
 for index in "${!handlers[@]}"; do
-  [[ "${handlers[$index]}" != reserved ]] || continue
-  number=$((index + 1))
-  if ((number < 10)); then number="$number|0$number"; fi
-  grep -Fq "      $number) ${handlers[$index]}" <<< "$dispatch"
+  IFS='|' read -r section handler argument pause_policy label <<< "${entries[index]}"
+  [[ "$handler" == "${handlers[index]}" && -n "$section" && -n "$label" ]]
+  case "$pause_policy" in error|always|never) ;; *) exit 1 ;; esac
+  printf -v number '%02d' "$((index + 1))"
+  grep -Fq "[$number] $label" "$TMP/output"
+  if [[ "$handler" == verify_github_backup || "$handler" == restore_from_github ]]; then
+    [[ "$argument" == choose ]]
+  else
+    [[ -z "$argument" ]]
+  fi
 done
-! grep -Fq '[11]' "$TMP/output"
-! grep -Eq '^[[:space:]]+11\)' <<< "$dispatch"
+! grep -Fq '[24]' "$TMP/output"
 
-echo 'PASS: WebDAV deletes by group index and rehearsal pauses once before clearing the result'
+(
+  for handler in "${handlers[@]}"; do
+    eval "$handler() { printf '%s\\n' '$handler' \"\$*\" >> \"\$TMP/dispatched\"; return \"\$handler_status\"; }"
+  done
+  pause() { printf 'pause\n' >> "$TMP/dispatched"; }
+  warn() { printf 'warning\n' >> "$TMP/dispatched"; }
+  for handler_status in 0 1; do
+    for index in "${!entries[@]}"; do
+      IFS='|' read -r section handler argument pause_policy label <<< "${entries[index]}"
+      : > "$TMP/dispatched"
+      : > "$TMP/expected"
+      printf '%s\n' "$handler" "$argument" >> "$TMP/expected"
+      if (( handler_status != 0 )) && [[ "$handler" == check_for_project_updates ]]; then printf 'warning\n' >> "$TMP/expected"; fi
+      if [[ "$pause_policy" == always ]] || { [[ "$pause_policy" == error ]] && (( handler_status != 0 )); }; then
+        printf 'pause\n' >> "$TMP/expected"
+      fi
+      run_menu_entry "${entries[index]}"
+      cmp "$TMP/expected" "$TMP/dispatched"
+    done
+  done
+  handler_status=0
+  for index in "${!entries[@]}"; do
+    printf -v number '%02d' "$((index + 1))"
+    : > "$TMP/dispatched"
+    (VBM_SKIP_UPDATE_CHECK=1 main_menu) <<< "$number" >/dev/null
+    [[ "$(head -n 1 "$TMP/dispatched")" == "${handlers[index]}" ]]
+  done
+  for number in 0 00 24 99 '-1' '1+1' '08x' '1000000000000000000000000'; do
+    : > "$TMP/dispatched"
+    (VBM_SKIP_UPDATE_CHECK=1 main_menu) <<< "$number" >/dev/null
+    ! grep -Fxq configure_wizard "$TMP/dispatched"
+  done
+)
+
+echo 'PASS: uniform history actions, contiguous single-source menu, routing and pause policies'

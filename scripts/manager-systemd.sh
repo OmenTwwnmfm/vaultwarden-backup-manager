@@ -185,7 +185,7 @@ pause_systemd_timer() {
 }
 
 resume_systemd_timer() {
-  if [[ ! -f /etc/systemd/system/vw-backup.timer ]]; then err "找不到 timer 文件，请先使用菜单 [14] 安装/配置。"; return 1; fi
+  if [[ ! -f /etc/systemd/system/vw-backup.timer ]]; then err "找不到 timer 文件，请先使用【安装 / 修改自动备份】。"; return 1; fi
   systemctl daemon-reload || return 1
   systemctl enable --now vw-backup.timer || return 1
   ok "自动备份已恢复。"
@@ -250,7 +250,7 @@ configure_backup_policy() {
     secondary=none
     echo "当前双目标模式：GitHub 和 WebDAV 均须通过；不另外设置次目标。"
   else
-    read_validated secondary "次目标 github / webdav / none（兼容旧配置；双目标推荐在 [14] 选择 both）" "${SECONDARY_TARGET:-none}" input_secondary_target_allowed "次目标必须为 github、webdav 或 none，且不能与主目标相同。" || return 0
+    read_validated secondary "次目标 github / webdav / none（兼容旧配置；双目标推荐在【安装 / 修改自动备份】选择 both）" "${SECONDARY_TARGET:-none}" input_secondary_target_allowed "次目标必须为 github、webdav 或 none，且不能与主目标相同。" || return 0
   fi
   secondary="${secondary,,}"
   read_choice snapshot "快照模式 stop / online" "${SNAPSHOT_MODE:-stop}" stop online || return 0
@@ -277,7 +277,7 @@ configure_backup_policy() {
 show_schedule_help() {
   cat <<'TXT'
 推荐使用 Ubuntu/Debian 原生 systemd timer，不依赖 1Panel 计划任务或 cron。
-主菜单 [14] 安装/修改自动备份，[15] 查看状态，[16] 暂停，[17] 恢复。
+主菜单“自动化与安全”分组提供安装 / 修改自动备份、查看状态、暂停及恢复功能。
 默认每天 05:20，按 VPS 系统本地时区运行；Persistent=true 可在 VPS 关机错过计划后，于下次启动补执行。
 
 若此前已经在 1Panel 或 cron 创建同一时间的计划任务，请停用旧任务，避免重复备份。

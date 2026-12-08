@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The manager sources, installs (menu [22]) and staleness-checks the modules
+# The manager sources, installs and staleness-checks the modules
 # listed in MANAGER_MODULES. Every scripts/manager-*.sh must be on that list.
 set -Eeuo pipefail
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"

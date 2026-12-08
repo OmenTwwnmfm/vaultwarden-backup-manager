@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 
 STORAGE_MODULES = (
     "vw_storage_types", "vw_storage_layout", "vw_storage_integrity",
-    "vw_storage_signing", "vw_storage_retention", "vw_storage_webdav",
+    "vw_storage_signing", "vw_storage_retention", "vw_storage_transport", "vw_storage_webdav",
     "vw_storage_config", "vw_storage_cli",
 )
 
