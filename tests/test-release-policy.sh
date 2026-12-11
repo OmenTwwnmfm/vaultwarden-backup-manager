@@ -26,6 +26,9 @@ err() { printf '%s\n' "$*" >&2; }
 install_helper_scripts() { printf '%s\n' 'Synced helpers'; }
 
 export VBM_PROJECT_ROOT="$TMP/client" UPDATE_CHANNEL=stable
+CONFIG_FILE="$TMP/update.conf"
+printf 'UPDATE_REQUIRE_SIGNED=0\n' > "$CONFIG_FILE"
+vw_require_secure_config() { return 0; }
 VERSION=1.5.0
 (check_for_project_updates) <<< no > "$TMP/declined"
 [[ "$(git -C "$TMP/client" rev-parse HEAD)" == "$initial_commit" ]]

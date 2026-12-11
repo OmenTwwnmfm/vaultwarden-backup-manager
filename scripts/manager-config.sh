@@ -255,6 +255,7 @@ load_config() {
   ALERT_MAX_BACKUP_AGE_HOURS="${ALERT_MAX_BACKUP_AGE_HOURS:-}"
   ALERT_MAX_DRILL_AGE_DAYS="${ALERT_MAX_DRILL_AGE_DAYS:-90}"
   GITHUB_REPO_WARN_MIB=$(vw_github_warn_mib) || return 1
+  UPDATE_REQUIRE_SIGNED="${UPDATE_REQUIRE_SIGNED:-1}"
   CONTAINER_MATCH="${CONTAINER_MATCH:-}"
   GITHUB_REPO="${GITHUB_REPO:-}"
   GITHUB_BRANCH="${GITHUB_BRANCH:-main}"
@@ -277,6 +278,7 @@ write_config() {
     printf 'RETENTION_DAYS=%q\n' "$retention"
     printf 'MAX_FILE_MIB=%q\n' "$max_mib"
     printf 'GITHUB_REPO_WARN_MIB=%q\n' "${GITHUB_REPO_WARN_MIB:-500}"
+    printf 'UPDATE_REQUIRE_SIGNED=%q\n' "${UPDATE_REQUIRE_SIGNED:-1}"
     printf 'AGE_IDENTITY_DEFAULT=%q\n' "$identity_default"
     printf 'SYSTEMD_TIME=%q\n' "${SYSTEMD_TIME:-*-*-* 05:20:00}"
     printf 'BACKUP_FREQUENCY=%q\n' "${BACKUP_FREQUENCY:-daily}"

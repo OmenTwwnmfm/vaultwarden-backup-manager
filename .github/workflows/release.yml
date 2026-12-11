@@ -1,0 +1,68 @@
+name: Release assets
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  # Published tag objects and assets are immutable. Corrections use a new version.
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RELEASE_TAG: ${{ github.ref_name }}
+      EVENT_OBJECT: ${{ github.event.after }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Verify immutable signed release reference
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag_object=$(git rev-parse "refs/tags/$RELEASE_TAG")
+          commit=$(git rev-parse "refs/tags/$RELEASE_TAG^{commit}")
+          test "$EVENT_OBJECT" = "$tag_object" || test "$EVENT_OBJECT" = "$commit"
+          test "$(git rev-parse HEAD)" = "$commit"
+          test -s docs/maintainer-allowed-signers
+          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=docs/maintainer-allowed-signers verify-tag "$RELEASE_TAG"
+          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=docs/maintainer-allowed-signers verify-commit "$commit"
+          printf 'RELEASE_COMMIT=%s\n' "$commit" >> "$GITHUB_ENV"
+          printf 'RELEASE_OBJECT=%s\n' "$tag_object" >> "$GITHUB_ENV"
+          existing_releases=$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[].tag_name')
+          if grep -Fx -- "$RELEASE_TAG" <<< "$existing_releases"; then
+            echo 'This release already exists. Publish a new version to correct released assets.' >&2
+            exit 1
+          fi
+      - name: Build exact tag assets once
+        run: python -B scripts/vw-release.py build --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" --directory dist
+      - name: Check packed contents
+        run: python -B scripts/vw-release.py verify --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" --directory dist
+      - name: Upload to draft and verify downloaded assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')" = "$RELEASE_OBJECT"
+          gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
+          gh release upload "$RELEASE_TAG" dist/*
+          mkdir downloaded
+          gh release download "$RELEASE_TAG" --dir downloaded
+          (cd downloaded && sha256sum -c SHA256SUMS)
+          python -B scripts/vw-release.py verify --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" --directory downloaded
+          test "$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')" = "$RELEASE_OBJECT"
+          gh release edit "$RELEASE_TAG" --draft=false

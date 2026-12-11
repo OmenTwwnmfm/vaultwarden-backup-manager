@@ -67,8 +67,10 @@ vw_update_config_values "CONTAINER_MATCH=$value_with_space"
 ( set +u; source "$CONFIG_FILE"; [[ "$CONTAINER_MATCH" == "$value_with_space" ]] ) || { echo "FAIL: value was not shell-escaped" >&2; exit 1; }
 [[ ! -e "$TMP/pwned" ]] || { echo "FAIL: config value was executed" >&2; exit 1; }
 vw_update_config_values "GITHUB_REPO_WARN_MIB=750"
+vw_update_config_values "UPDATE_REQUIRE_SIGNED=1"
 vw_update_config_values "RETENTION_DAYS=60"
 grep -Fxq 'GITHUB_REPO_WARN_MIB=750' "$CONFIG_FILE" || { echo "FAIL: capacity threshold was not preserved" >&2; exit 1; }
+grep -Fxq 'UPDATE_REQUIRE_SIGNED=1' "$CONFIG_FILE" || { echo "FAIL: source signature policy was not preserved" >&2; exit 1; }
 echo "PASS: partial config updates preserve concurrent settings and stay escaped"
 
 for url in https://ntfy.sh/topic https://hooks.example.com:8443/path http://localhost:8080/hook http://127.0.0.1/x 'http://[::1]:9000/'; do

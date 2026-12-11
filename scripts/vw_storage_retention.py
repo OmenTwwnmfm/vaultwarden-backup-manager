@@ -149,18 +149,82 @@ def prune_github(directory, days, local_directory, signing_directory, pending=No
     return deleted
 
 
-def git_replica(repo, commit, path):
-    canonical = archive_name_for_local_path(path)
-    marker_paths = [member + ".keep" for member in members_for(canonical)]
-    prefix = group_name(canonical) + "/"
-    marker_paths.extend(prefix + member + ".keep" for member in members_for(canonical))
-    marker_paths.append(prefix + ".keep")
-    if any(subprocess.run(["git", "-C", str(repo), "cat-file", "-e", commit + ":" + marker], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0 for marker in marker_paths):
-        return False
-    grouped = subprocess.run(["git", "-C", str(repo), "cat-file", "-e", commit + ":" + group_name(canonical)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
-    relative = (prefix if grouped else "") + path.name
-    with subprocess.Popen(["git", "-C", str(repo), "cat-file", "blob", commit + ":" + relative], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as process:
+class GitReplica:
+    def __init__(self, repo, commit):
+        self.repo = str(repo)
+        self.commit = commit
+        self.entries = None
+        self.process = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exception):
+        if self.process is not None:
+            try:
+                self.process.stdin.close()
+            except OSError:
+                pass
+            self.process.stdout.close()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.kill()
+                self.process.wait()
+
+    def load(self):
+        listing = subprocess.run(
+            ["git", "-C", self.repo, "ls-tree", "-r", "-t", "-z", "--full-tree", self.commit],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        if listing.returncode != 0:
+            self.entries = {}
+            return
+        entries = {}
+        for entry in listing.stdout.split(b"\0"):
+            if entry:
+                metadata, name = entry.split(b"\t", 1)
+                mode, kind, object_id = metadata.split()
+                entries[name] = (kind, object_id)
+        self.process = subprocess.Popen(
+            ["git", "-C", self.repo, "cat-file", "--batch"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+        self.entries = entries
+
+    def __call__(self, path):
+        if self.entries is None:
+            self.load()
+        canonical = archive_name_for_local_path(path)
+        prefix = group_name(canonical) + "/"
+        markers = [member + ".keep" for member in members_for(canonical)]
+        markers.extend(prefix + member + ".keep" for member in members_for(canonical))
+        markers.append(prefix + ".keep")
+        if any(marker.encode("ascii") in self.entries for marker in markers):
+            return False
+        grouped = group_name(canonical).encode("ascii") in self.entries
+        relative = (prefix if grouped else "") + path.name
+        kind, object_id = self.entries.get(relative.encode("ascii"), (None, None))
+        if kind != b"blob":
+            return False
+        self.process.stdin.write(object_id + b"\n")
+        self.process.stdin.flush()
+        header = self.process.stdout.readline(256).split()
+        if len(header) != 3 or header[:2] != [object_id, b"blob"] or not header[2].isdigit():
+            raise ValueError("Git 副本内容读取失败")
+        remaining = int(header[2])
         digest = hashlib.sha256()
-        while chunk := process.stdout.read(CHUNK_SIZE):
+        while remaining:
+            chunk = self.process.stdout.read(min(CHUNK_SIZE, remaining))
+            if not chunk:
+                raise ValueError("Git 副本内容不完整")
             digest.update(chunk)
-        return process.wait() == 0 and digest.hexdigest() == file_digest(path)
+            remaining -= len(chunk)
+        if self.process.stdout.read(1) != b"\n":
+            raise ValueError("Git 副本内容读取失败")
+        return digest.hexdigest() == file_digest(path)
+
+
+def git_replica(repo, commit, path):
+    with GitReplica(repo, commit) as replica:
+        return replica(path)

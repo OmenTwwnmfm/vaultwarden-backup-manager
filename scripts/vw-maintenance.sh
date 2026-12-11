@@ -6,10 +6,82 @@ release_version_allowed() {
   [[ "$(printf '%s\n' "$current" "$candidate" | sort -Vr | sed -n '1p')" == "$candidate" ]]
 }
 
+project_update_signature_policy() {
+  local config="${CONFIG_FILE:-/etc/vaultwarden-backup.conf}"
+  local UPDATE_REQUIRE_SIGNED=1
+  if [[ -e "$config" || -L "$config" ]]; then
+    vw_require_secure_config "$config" || return 1
+    # shellcheck source=/dev/null
+    source "$config" || return 1
+  fi
+  case "$UPDATE_REQUIRE_SIGNED" in
+    0|1) printf '%s' "$UPDATE_REQUIRE_SIGNED" ;;
+    *) warn "UPDATE_REQUIRE_SIGNED 必须为 0 或 1，更新停止。"; return 1 ;;
+  esac
+}
+
+require_project_signers() {
+  local signers="$1" directory
+  directory=$(dirname -- "$signers") || return 1
+  if [[ ! -f "$signers" || -L "$signers" || -L "$directory" ]] ||
+     [[ "$(readlink -f -- "$signers")" != "$signers" ]] ||
+     [[ "$(stat -c '%u:%a:%h' -- "$signers")" != 0:600:1 ]] ||
+     [[ "$(stat -c '%u:%a' -- "$directory")" != 0:700 ]]; then
+    warn "源码签名信任文件缺失或权限不安全：$signers；须由维护者手动核对公钥后安装，文件 root:600、目录 root:700。"
+    return 1
+  fi
+}
+
+verify_project_object_signature() {
+  local project_root="$1" object="$2" kind="$3" signers="$4" content result
+  content=$(git -C "$project_root" cat-file "$kind" "$object") || return 1
+  if [[ "$kind" == commit ]]; then
+    content=$(sed '/^$/q' <<< "$content")
+    if ! grep -q '^gpgsig -----BEGIN SSH SIGNATURE-----$' <<< "$content"; then
+      warn "拒绝更新：目标提交无 SSH 签名（$object）。"
+      return 1
+    fi
+  elif ! grep -q '^-----BEGIN SSH SIGNATURE-----$' <<< "$content"; then
+    warn "拒绝更新：发布标签无 SSH 签名（$object）。"
+    return 1
+  fi
+  if result=$(LC_ALL=C git -C "$project_root" -c gpg.format=ssh -c "gpg.ssh.allowedSignersFile=$signers" "verify-$kind" "$object" 2>&1); then
+    return 0
+  fi
+  if grep -Fq 'Good "git" signature' <<< "$result"; then
+    warn "拒绝更新：签名者不在源码信任名单中，或信任名单已撤销该签名者（$object）。"
+  else
+    warn "拒绝更新：源码签名损坏或验签失败（$object），请核对公钥指纹和信任文件。"
+  fi
+  return 1
+}
+
+verify_project_update() {
+  local project_root="$1" target_commit="$2"
+  local signers="${3:-/etc/vaultwarden-backup/allowed_signers}"
+  local unsigned_base="${4:-d0b98d3794413a047626812444101363ef0040fa}" tag tags tag_object
+  require_project_signers "$signers" || return 1
+  if [[ "$target_commit" == "$unsigned_base" ]] || ! git -C "$project_root" merge-base --is-ancestor "$unsigned_base" "$target_commit"; then
+    warn "拒绝更新：目标提交不在 v1.7.3 之后的签名更新历史中。"
+    return 1
+  fi
+  verify_project_object_signature "$project_root" "$target_commit" commit "$signers" || return 1
+  tags=$(git -C "$project_root" tag --points-at "$target_commit") || return 1
+  while IFS= read -r tag; do
+    [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || continue
+    tag_object=$(git -C "$project_root" rev-parse "refs/tags/$tag") || return 1
+    if [[ "$(git -C "$project_root" cat-file -t "$tag_object")" != tag ]]; then
+      warn "拒绝更新：发布标签无签名（$tag）。"
+      return 1
+    fi
+    verify_project_object_signature "$project_root" "$tag_object" tag "$signers" || return 1
+  done <<< "$tags"
+}
+
 check_for_project_updates() {
   [[ "${VBM_SKIP_UPDATE_CHECK:-0}" == 1 ]] && return 0
   local project_root="${VBM_PROJECT_ROOT:-$(readlink -f -- "$SCRIPT_DIR/..")}"
-  local target_commit remote_version current_commit working_tree answer
+  local target_commit remote_version current_commit working_tree answer require_signed
   [[ -d "$project_root/.git" ]] || return 0
   command -v git >/dev/null 2>&1 || return 0
   working_tree=$(git -C "$project_root" status --porcelain) || return 1
@@ -17,7 +89,8 @@ check_for_project_updates() {
     warn "项目有本地修改，跳过更新。"
     return 0
   fi
-  timeout 20s git -C "$project_root" fetch --no-tags origin refs/heads/main || return 1
+  require_signed=$(project_update_signature_policy) || return 1
+  timeout 20s git -C "$project_root" fetch --tags origin refs/heads/main || return 1
   target_commit=$(git -C "$project_root" rev-parse FETCH_HEAD) || return 1
   current_commit=$(git -C "$project_root" rev-parse HEAD) || return 1
   [[ "$current_commit" != "$target_commit" ]] || { ok "源码已与远端 main 同步。"; return 0; }
@@ -27,6 +100,11 @@ check_for_project_updates() {
     return 1
   fi
   git -C "$project_root" merge-base --is-ancestor "$current_commit" "$target_commit" || { warn "更新需要快进，当前提交不在目标版本历史中。"; return 1; }
+  if [[ "$require_signed" == 1 ]]; then
+    verify_project_update "$project_root" "$target_commit" || return 1
+  else
+    warn "警告：UPDATE_REQUIRE_SIGNED=0，源码更新验签已关闭；仅用于临时排错，请恢复为 1。"
+  fi
   printf '当前 v%s，远端 main 版本 v%s\n' "$VERSION" "$remote_version"
   git -C "$project_root" show "$target_commit:CHANGELOG.md" | sed -n '1,16p' || return 1
   while true; do
@@ -37,6 +115,14 @@ check_for_project_updates() {
       *) err "请输入 yes 确认更新，或输入 no / 0 返回；当前步骤保留。" ;;
     esac
   done
+  working_tree=$(git -C "$project_root" status --porcelain) || return 1
+  if [[ -n "$working_tree" || "$(git -C "$project_root" rev-parse HEAD)" != "$current_commit" ]]; then
+    warn "确认期间源码状态已变化，更新停止，请重新检查。"
+    return 1
+  fi
+  if [[ "$require_signed" == 1 ]]; then
+    verify_project_update "$project_root" "$target_commit" || return 1
+  fi
   git -C "$project_root" merge --ff-only "$target_commit" || return 1
   install_helper_scripts || warn "请使用【同步已安装后台脚本】重试。"
   exec env VBM_SKIP_UPDATE_CHECK=1 VBM_PROJECT_ROOT="$project_root" bash "$project_root/run.sh"

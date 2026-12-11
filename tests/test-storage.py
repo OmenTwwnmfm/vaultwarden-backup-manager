@@ -647,6 +647,64 @@ class StorageTests(unittest.TestCase):
         commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
         self.assertTrue(storage_retention.git_replica(repo, commit, self.archive))
 
+    def test_batched_git_replica_reuses_process_and_checks_each_local_content(self):
+        repo = self.directory / "replica"
+        repo.mkdir()
+        for member in (NAME, NAME + ".sha256"):
+            (repo / member).write_bytes((self.directory / member).read_bytes())
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "core.autocrlf", "false"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "fixture"], check=True)
+        commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        with patch.object(storage_retention.subprocess, "Popen", wraps=subprocess.Popen) as processes:
+            with storage_retention.GitReplica(repo, commit) as replica:
+                self.assertTrue(replica(self.archive))
+                self.assertTrue(replica(Path(str(self.archive) + ".sha256")))
+                self.archive.write_bytes(PAYLOAD + b"changed locally")
+                self.assertFalse(replica(self.archive))
+                self.archive.write_bytes(PAYLOAD)
+                (repo / NAME).write_bytes(b"changed working tree")
+                self.assertTrue(replica(self.archive))
+                process = replica.process
+            self.assertEqual(len(processes.call_args_list), 2)
+            self.assertIsNotNone(process.poll())
+
+    def test_batched_git_replica_incomplete_stream_preserves_local_group(self):
+        os.utime(self.archive, (1, 1))
+        with storage_retention.GitReplica(self.directory, "0" * 40) as replica:
+            replica.entries = {NAME.encode(): (b"blob", b"a" * 40)}
+            replica.process = Mock()
+            replica.process.stdout.readline.return_value = b"a" * 40 + b" blob 1024\n"
+            replica.process.stdout.read.return_value = b""
+            self.assertEqual(storage_retention.prune_local(self.directory, 30, replica=replica), [])
+        self.assertEqual(self.archive.read_bytes(), PAYLOAD)
+
+    def test_batched_git_replica_rejects_mixed_layouts_and_remote_keep(self):
+        repo = self.directory / "replica"
+        repo.mkdir()
+        grouped = repo / storage_layout.group_name(NAME)
+        grouped.mkdir()
+        (repo / NAME).write_bytes(self.archive.read_bytes())
+        checksum = Path(str(self.archive) + ".sha256")
+        (grouped / checksum.name).write_bytes(checksum.read_bytes())
+        subprocess.run(["git", "init", "-q", str(repo)], check=True)
+        subprocess.run(["git", "-C", str(repo), "config", "core.autocrlf", "false"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "mixed"], check=True)
+        commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        with storage_retention.GitReplica(repo, commit) as replica:
+            self.assertFalse(replica(self.archive))
+            self.assertTrue(replica(checksum))
+        (grouped / NAME).write_bytes(self.archive.read_bytes())
+        (repo / (NAME + ".keep")).touch()
+        subprocess.run(["git", "-C", str(repo), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "protected"], check=True)
+        commit = subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+        with storage_retention.GitReplica(repo, commit) as replica:
+            self.assertFalse(replica(self.archive))
+            self.assertFalse(replica(checksum))
+
     def test_github_expiration_requires_verified_minimum_and_honors_protection(self):
         signing = self.directory / "signing"
         make_signing_fixture(signing)

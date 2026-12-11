@@ -1,4 +1,5 @@
 from pathlib import Path
+from contextlib import ExitStack
 import argparse
 import os
 import re
@@ -6,7 +7,7 @@ import sys
 from vw_storage_config import commit_wizard_config, configure_webdav, load_webdav_config
 from vw_storage_integrity import file_digest, verify_local, verify_member
 from vw_storage_layout import archive_name_for_local_path, local_group_paths, local_member_path, local_sets, members_for, regular_file
-from vw_storage_retention import delete_local, git_replica, prune_github, prune_local, set_local_keep
+from vw_storage_retention import GitReplica, delete_local, prune_github, prune_local, set_local_keep
 from vw_storage_signing import check_signing_key, initialize_signing, read_signer_entry, sign_backup, trust_signature_candidate, verify_signature, verify_signature_candidate
 from vw_storage_types import DEFAULT_CONFIG, SIGNING_DIRECTORY
 from vw_storage_webdav import WebDAV
@@ -114,21 +115,22 @@ def main():
         set_local_keep(args.directory, args.name, args.action == "protect")
         print("本地备份组已永久保留" if args.action == "protect" else "本地备份组已取消永久保留")
     elif args.command == "prune-local":
-        replica_check = None
-        if args.replica:
-            def replica_check(path):
-                replica_path = local_member_path(args.replica, archive_name_for_local_path(path), path.name)
-                return regular_file(replica_path) and file_digest(path) == file_digest(replica_path)
-        elif args.replica_git:
-            repo, commit = args.replica_git
-            if not re.fullmatch(r"[a-f0-9]{40,64}", commit):
-                raise ValueError("Git 副本必须指定已核验的提交")
-            replica_check = lambda path: git_replica(repo, commit, path)
-        elif args.webdav:
-            remote = WebDAV(load_webdav_config(args.config))
-            remote_names = remote.list_members()
-            replica_check = lambda path: remote.matching_replica(path, remote_names)
-        removed = prune_local(args.directory, args.retention_days, replica=replica_check, pending=args.pending)
+        with ExitStack() as resources:
+            replica_check = None
+            if args.replica:
+                def replica_check(path):
+                    replica_path = local_member_path(args.replica, archive_name_for_local_path(path), path.name)
+                    return regular_file(replica_path) and file_digest(path) == file_digest(replica_path)
+            elif args.replica_git:
+                repo, commit = args.replica_git
+                if not re.fullmatch(r"[a-f0-9]{40,64}", commit):
+                    raise ValueError("Git 副本必须指定已核验的提交")
+                replica_check = resources.enter_context(GitReplica(repo, commit))
+            elif args.webdav:
+                remote = WebDAV(load_webdav_config(args.config))
+                remote_names = remote.list_members()
+                replica_check = lambda path: remote.matching_replica(path, remote_names)
+            removed = prune_local(args.directory, args.retention_days, replica=replica_check, pending=args.pending)
         print(f"已按保留期限清理 {len(removed)} 组本地常规备份")
     elif args.command == "prune-github":
         for name in prune_github(args.directory, args.days, args.local_directory, args.signing_dir, args.pending):

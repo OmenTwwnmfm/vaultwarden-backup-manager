@@ -5,8 +5,8 @@ set -Eeuo pipefail
 umask 077
 unset VW_CONFIG_FILE VW_LOG_FILE VW_LOCK_FILE VW_STATE_DIR VW_COMMON_LIB VW_MANIFEST_TOOL VW_ARCHIVE_CHECK_TOOL VW_MIN_FREE_MB VW_PERF_FILE VW_PERF_LOCK_FILE VW_DIAG_REPORT_DIR VW_WEBDAV_CONFIG_FILE
 
-VERSION="1.7.3"
-VERSION_UPDATED_AT="2026/12/08 19:30"
+VERSION="1.8.0"
+VERSION_UPDATED_AT="2026/12/11 20:37"
 # shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime
 CONFIG_FILE="/etc/vaultwarden-backup.conf"
 # shellcheck disable=SC2034 # read by trusted manager modules loaded at runtime

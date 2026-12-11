@@ -1,11 +1,16 @@
 from pathlib import Path
 import os
 import re
+import stat
 from vw_storage_types import ARCHIVE_PATTERN, MEMBER_PATTERN
 
 
 def regular_file(path):
-    return path.is_file() and not path.is_symlink() and path.stat().st_nlink == 1
+    try:
+        metadata = path.lstat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISREG(metadata.st_mode) and metadata.st_nlink == 1
 
 
 def require_archive(name):
@@ -25,17 +30,19 @@ def group_name(name):
     return name.removesuffix(".tar.gz.age")
 
 
-def local_member_path(directory, name, member):
+def local_group_directory(directory, name):
     directory = Path(directory)
     grouped_dir = directory / group_name(name)
-    grouped = grouped_dir / member
-    flat = directory / member
     if os.path.lexists(grouped_dir) and (grouped_dir.is_symlink() or not grouped_dir.is_dir()):
         raise ValueError("备份组目录不能是链接或非目录文件")
     if grouped_dir.is_dir() and not grouped_dir.is_symlink():
         if any(os.path.lexists(grouped_dir / candidate) for candidate in members_for(name)) or os.path.lexists(grouped_dir / ".keep"):
-            return grouped
-    return flat
+            return grouped_dir
+    return directory
+
+
+def local_member_path(directory, name, member):
+    return local_group_directory(directory, name) / member
 
 
 def archive_leaf(name):
@@ -168,8 +175,8 @@ def remote_name_valid(name, *, temporary=False):
 
 
 def local_group_paths(directory, name):
-    return [local_member_path(directory, name, member) for member in members_for(name)
-            if os.path.lexists(local_member_path(directory, name, member))]
+    parent = local_group_directory(directory, name)
+    return [parent / member for member in members_for(name) if os.path.lexists(parent / member)]
 
 
 def local_is_grouped(directory, name):
@@ -180,10 +187,11 @@ def local_is_grouped(directory, name):
 def local_keep_paths(directory, name):
     directory = Path(directory)
     group = directory / group_name(name)
+    parent = local_group_directory(directory, name)
     markers = [directory / (member + ".keep") for member in members_for(name)]
     if group.is_dir() and not group.is_symlink():
         markers.append(group / ".keep")
-    markers.extend(local_member_path(directory, name, member + ".keep") for member in members_for(name))
+    markers.extend(parent / (member + ".keep") for member in members_for(name))
     return markers
 
 

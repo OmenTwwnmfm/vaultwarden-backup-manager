@@ -10,7 +10,7 @@
 ![Deploy](https://img.shields.io/badge/deploy-1Panel%20%7C%20Compose%20%7C%20Docker-1677ff)
 ![Encryption](https://img.shields.io/badge/encryption-age-16a34a)
 ![Scheduler](https://img.shields.io/badge/scheduler-systemd-6d28d9)
-[![Version](https://img.shields.io/badge/version-1.7.3-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.7.3)
+[![Version](https://img.shields.io/badge/version-1.8.0-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.8.0)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Tests](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/actions/workflows/ci.yml/badge.svg)
 
@@ -28,7 +28,7 @@
 
 > **源码仓库与备份存储必须分离。** 本仓库仅放项目代码和文档。GitHub 备份目标须使用独立 Private 仓库，WebDAV 须使用专用目录。不要把数据库、附件、age 私钥、SSH 私钥、WebDAV 凭据、真实配置或其他秘密提交到源码仓库。
 
-**v1.7.3：连续菜单编号与存储流程精简。** 菜单 `[10]` 继续统一管理 GitHub、本地和 WebDAV 历史备份；原 `[11]` 空缺由 WebDAV 配置补齐，后续操作顺次前移。菜单注册表集中维护顺序与动作，管理台显示版本与更新时间，不显示 tag。WebDAV 传输与备份组操作分层，复用上传 / 下载流程；快照管道和备份退出处理同步加固。详情见[更新日志](CHANGELOG.md)，GitHub 容量告警及旧库轮换见[完整手册](docs/完整使用手册.md#备份仓库轮换)。备份及配置格式不变，无需迁移历史数据。
+**v1.8.0 增加源码签名更新、Release 附件验证和 Git 副本核验提速。** 更新默认要求独立维护者签名，首次从旧版迁移须手动核对公钥并安装源码树外信任文件。30 组小文件的 Windows 清理基准从 82.55 秒降至 0.469 秒，完整备份耗时须按实际环境测量。升级说明与基准方法见[更新日志](CHANGELOG.md)、[维护者签名](docs/维护者签名.md)和[性能优化](docs/性能优化.md)。
 
 ## 主菜单预览
 
@@ -391,13 +391,14 @@ CI 在每次推送和 Pull Request 时运行（见仓库 Actions 中的 Tests �
 
 ```bash
 # Shell 语法与静态检查
-for script in run.sh scripts/*.sh tests/*.sh; do bash -n "$script"; done
-shellcheck -x --severity=warning run.sh scripts/*.sh tests/*.sh
+for script in run.sh scripts/*.sh tests/*.sh tests/integration/*.sh; do bash -n "$script"; done
+shellcheck -x --severity=warning run.sh scripts/*.sh tests/*.sh tests/integration/*.sh
 
 # 全部测试
 for test in tests/*.sh; do bash "$test"; done
 python3 -B tests/test-archive-check.py
 python3 -B tests/test-storage.py
+python3 -B tests/test-release-assets.py
 ```
 
 提交涉及备份、加密、恢复和容器启停的修改前，请先在本地跑通全部测试。
@@ -410,6 +411,9 @@ python3 -B tests/test-storage.py
 - [恢复演练记录模板](docs/恢复演练记录模板.md)
 - [支持矩阵](docs/支持矩阵.md)
 - [路线图](ROADMAP.md)
+- [维护者签名与旧版迁移](docs/维护者签名.md)
+- [发布流程](docs/发布流程.md)
+- [性能优化与复现](docs/性能优化.md)
 
 ## 性能数据
 
@@ -430,6 +434,8 @@ vbm
 如果此前显示 `Command 'vbm' not found`，进入项目目录重新运行 `sudo bash ./run.sh` 即可触发自修复；若 `/usr/local/bin` 不在系统 PATH 中，脚本会在适用时创建 `/usr/bin/vbm` 兼容入口。
 
 交互式启动或选择 `[22]` 时会检查源码仓库的 `main` 分支。工作区干净、目标版本有效且可快进时，输入 `yes` 即可更新源码并同步后台脚本。从旧版管理台升级时，仍使用旧版显示的“检查 / 更新项目源码”入口；进入 v1.7.3 后再按新编号操作。
+
+v1.8.0 默认开启源码签名门禁，安装者须按维护者签名文档手动核对并安装独立信任文件。首次从 v1.7.3 或更早版本迁移时，先按文档人工验证新提交及标签。正式签名切换点记录在 CHANGELOG 和 v1.8.0 Release 说明中。
 
 ### 性能记录为空时怎么办？
 

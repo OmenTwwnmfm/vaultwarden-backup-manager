@@ -12,6 +12,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Verify signed main commit
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=docs/maintainer-allowed-signers verify-commit HEAD
       - uses: actions/setup-python@v5
         with:
           python-version: "3.x"
@@ -21,9 +26,9 @@ jobs:
           sudo apt-get install -y shellcheck
       - name: Check shell syntax
         run: |
-          for script in run.sh scripts/*.sh tests/*.sh; do bash -n "$script"; done
+          for script in run.sh scripts/*.sh tests/*.sh tests/integration/*.sh; do bash -n "$script"; done
       - name: Run ShellCheck (warnings are blocking)
-        run: shellcheck -x --severity=warning run.sh scripts/*.sh tests/*.sh
+        run: shellcheck -x --severity=warning run.sh scripts/*.sh tests/*.sh tests/integration/*.sh
       - name: Run shell tests
         run: |
           for test in tests/*.sh; do bash "$test"; done
@@ -31,9 +36,17 @@ jobs:
         run: |
           python -B tests/test-archive-check.py
           python -B tests/test-storage.py
+          python -B tests/test-release-assets.py
           python -B -m compileall -q scripts tests
       - name: Verify Git retry test config isolation
         run: GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null bash tests/test-git-retry.sh
+
+  source-signature:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run real SSH update signature integration
+        run: sudo env VBM_SIGNATURE_INTEGRATION=1 bash tests/integration/source-signature.sh
 
   python-minimum:
     # Debian 11 ships Python 3.9 and Ubuntu 22.04 ships 3.10; keep both working.
@@ -56,7 +69,7 @@ jobs:
           python --version
           useradd --create-home tester
           chown -R tester "$GITHUB_WORKSPACE"
-          su tester -c 'cd "$GITHUB_WORKSPACE" && python -B tests/test-archive-check.py && python -B tests/test-storage.py && python -B -m compileall -q scripts tests'
+          su tester -c 'cd "$GITHUB_WORKSPACE" && python -B tests/test-archive-check.py && python -B tests/test-storage.py && python -B tests/test-release-assets.py && python -B -m compileall -q scripts tests'
 
   distro:
     # Verify stat/find/tar/sqlite3/coreutils behaviour on supported releases.
@@ -97,4 +110,4 @@ jobs:
           su tester -c 'cd "$GITHUB_WORKSPACE" && for test in tests/*.sh; do echo "== $test"; bash "$test" || exit 1; done'
       - name: Run Python tests
         run: |
-          su tester -c 'cd "$GITHUB_WORKSPACE" && python3 -B tests/test-archive-check.py && python3 -B tests/test-storage.py'
+          su tester -c 'cd "$GITHUB_WORKSPACE" && python3 -B tests/test-archive-check.py && python3 -B tests/test-storage.py && python3 -B tests/test-release-assets.py'
