@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
+import gzip
 import hashlib
+import io
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import tarfile
 import unittest
 import zipfile
 
@@ -75,6 +78,26 @@ class ReleaseAssetTests(unittest.TestCase):
         archive.unlink()
         with self.assertRaisesRegex(ValueError, "exactly"):
             self.verify()
+
+    def test_archive_contents_ignore_local_crlf_conversion(self):
+        self.git("config", "core.autocrlf", "true")
+        self.git("config", "core.eol", "crlf")
+        self.build()
+        self.verify()
+        names = release.asset_names(self.tag)
+        prefix = "vaultwarden-backup-manager-" + self.tag + "/"
+        with gzip.open(self.assets / names[0], "rb") as archive:
+            tar_bytes = archive.read()
+        reference = self.git("-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive",
+                             "--format=tar", "--prefix=" + prefix, self.commit)
+        self.assertEqual(tar_bytes, reference)
+        with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as archive:
+            self.assertEqual(archive.extractfile(prefix + "README.md").read(), b"Release fixture\n")
+        with zipfile.ZipFile(self.assets / names[1]) as archive:
+            self.assertEqual(archive.read(prefix + "README.md"), b"Release fixture\n")
+        self.git("config", "core.autocrlf", "false")
+        self.git("config", "core.eol", "lf")
+        self.verify()
 
     def test_forged_zip_and_recomputed_checksum_still_fail_tree_check(self):
         self.build()

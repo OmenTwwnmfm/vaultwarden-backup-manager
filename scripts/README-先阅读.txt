@@ -1,4 +1,4 @@
-Vaultwarden Backup Manager v1.8.0
+Vaultwarden Backup Manager v1.8.1
 =======================================
 
 适用环境

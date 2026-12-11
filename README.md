@@ -10,7 +10,7 @@
 ![Deploy](https://img.shields.io/badge/deploy-1Panel%20%7C%20Compose%20%7C%20Docker-1677ff)
 ![Encryption](https://img.shields.io/badge/encryption-age-16a34a)
 ![Scheduler](https://img.shields.io/badge/scheduler-systemd-6d28d9)
-[![Version](https://img.shields.io/badge/version-1.8.0-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.8.0)
+[![Version](https://img.shields.io/badge/version-1.8.1-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.8.1)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Tests](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/actions/workflows/ci.yml/badge.svg)
 
@@ -30,13 +30,15 @@
 
 **v1.8.0 增加源码签名更新、Release 附件验证和 Git 副本核验提速。** 更新默认要求独立维护者签名，首次从旧版迁移须手动核对公钥并安装源码树外信任文件。30 组小文件的 Windows 清理基准从 82.55 秒降至 0.469 秒，完整备份耗时须按实际环境测量。升级说明与基准方法见[更新日志](CHANGELOG.md)、[维护者签名](docs/维护者签名.md)和[性能优化](docs/性能优化.md)。
 
+v1.8.1 补充公钥使用说明、更新主菜单预览，并修复 Windows 换行配置影响 Release 附件核验的问题。
+
 ## 主菜单预览
 
-![Vaultwarden Backup Manager v1.7.3 隔离测试会话主菜单，编号连续且备份结果未记录](docs/images/vbm-main-menu.png)
+![Vaultwarden Backup Manager v1.8.1 主菜单示例，双目标、定时器未安装且备份结果未记录](docs/images/vbm-main-menu.png)
 
-上图由 v1.7.3 隔离测试会话的真实终端输出渲染，显示版本更新时间为 2026/12/08 19:30，操作编号连续为 `[01]`–`[23]`。`[10]` 统一管理三种来源；`[02]` 立即备份和 `[13]` 自动备份均支持 GitHub、WebDAV 或双目标。选择 `both` 后共用一次快照，依次上传并核验两端，两端均成功才报告整体成功。
+上图使用 v1.8.1 的 `render_main_menu()` 和菜单注册表生成，版本更新时间为 2026/12/11 22:20，操作编号连续为 `[01]`–`[23]`。示例设置定时目标为 `both`、定时器未安装、无历史结果，界面状态以实际服务器为准。
 
-截图不包含真实业务数据，也不代表生产备份结果；“最近备份”和三项核验均忠实保留为“未记录”。定时目标与运行状态来自隔离测试会话，实际以本机配置与运行结果为准。临时执行一次双目标备份不会自动修改原有定时目标。
+`[10]` 统一管理 GitHub、本地和 WebDAV 历史备份；`[02]` 立即备份和 `[13]` 自动备份均支持 GitHub、WebDAV 或双目标。选择 `both` 后共用一次快照，依次上传并核验两端，两端均成功才报告整体成功。`[21]` 同步后台脚本，`[22]` 验签更新源码并同步后台脚本。临时执行一次双目标备份后，定时任务继续使用 `[13]` 保存的目标。
 
 ## 先跑起来（3 分钟）
 
@@ -47,6 +49,28 @@ sudo bash ./run.sh
 ```
 
 启动后先选 `[01]` 完成首次配置（识别容器与 `/data` 路径、设置 age 公钥和备份目标），再选 `[02]` 做第一次手动备份。之后在任意目录执行 `vbm` 即可进入菜单。完整步骤见 [快速开始](docs/快速开始.md) 和下方「快速开始」章节。
+
+## 主页上的签名公钥怎么用
+
+维护者个人主页公布 VHM 和 VBM 两个项目各自的代码签名信息。VHM 公钥用于验证 Vaultwarden Hardening Manager，VBM 公钥用于验证本项目的维护者提交与正式版本标签。SHA256 指纹是公钥的标识，安装时用它核对取得的公钥。
+
+首次启用 VBM 签名更新时，在服务器运行以下命令查看公钥指纹，再与维护者主页的「VBM 维护者签名公钥」段落逐字核对。[主页核对位置](https://github.com/OmenTwwnmfm/OmenTwwnmfm#vbm-维护者签名公钥)
+
+```bash
+cd /opt/vaultwarden-backup-manager
+ssh-keygen -lf docs/maintainer-signing.pub -E sha256
+```
+
+核对后的预期指纹为 `SHA256:pgeB7ayCw3Mif6QpGQXpXcf6YOfE2LcXbT9YSiVzMDs`。按指南将可信公钥安装到 `/etc/vaultwarden-backup/allowed_signers`，从旧版迁移时先人工验签。完成后，日常更新使用主菜单 `[22]`，单独同步后台脚本使用 `[21]`。完整命令与旧版迁移步骤见[维护者签名指南](docs/维护者签名.md)。
+
+各类密钥的用途如下。
+
+| 密钥 | 用途与使用入口 |
+|---|---|
+| 维护者源码签名公钥 | 核对并信任项目代码，菜单 `[22]` 更新时验证提交与版本标签 |
+| 本机备份签名密钥 | 菜单 `[03]` 初始化，签署本机备份，验证和恢复时检查备份来源 |
+| age 加密公钥与恢复私钥 | 菜单 `[01]` 配置公钥用于加密，验证、恢复与演练使用原恢复私钥解密 |
+| GitHub Deploy Key | 访问独立的 GitHub 私有备份仓库 |
 
 ## 操作确认输入
 
@@ -433,7 +457,7 @@ vbm
 
 如果此前显示 `Command 'vbm' not found`，进入项目目录重新运行 `sudo bash ./run.sh` 即可触发自修复；若 `/usr/local/bin` 不在系统 PATH 中，脚本会在适用时创建 `/usr/bin/vbm` 兼容入口。
 
-交互式启动或选择 `[22]` 时会检查源码仓库的 `main` 分支。工作区干净、目标版本有效且可快进时，输入 `yes` 即可更新源码并同步后台脚本。从旧版管理台升级时，仍使用旧版显示的“检查 / 更新项目源码”入口；进入 v1.7.3 后再按新编号操作。
+交互式启动或选择 `[22]` 时会检查源码仓库的 `main` 分支。工作区干净、目标版本有效且可快进，并通过维护者签名验证后，输入 `yes` 即可更新源码并同步后台脚本。从旧版管理台升级时，使用旧版显示的“检查 / 更新项目源码”入口；进入新版后按当前菜单编号操作。
 
 v1.8.0 默认开启源码签名门禁，安装者须按维护者签名文档手动核对并安装独立信任文件。首次从 v1.7.3 或更早版本迁移时，先按文档人工验证新提交及标签。正式签名切换点记录在 CHANGELOG 和 v1.8.0 Release 说明中。
 
