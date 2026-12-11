@@ -2,10 +2,12 @@
 import argparse
 import gzip
 import hashlib
+import io
 from pathlib import Path
 import re
 import subprocess
 import sys
+import zipfile
 
 
 def git(repository, *arguments):
@@ -68,8 +70,13 @@ def verify(repository, tag, expected, directory):
         if archive.read() != expected_tar:
             raise ValueError("tarball does not match the exact tag tree")
     expected_zip = git(repository, "archive", "--format=zip", "--prefix=" + prefix, commit)
-    if (directory / names[1]).read_bytes() != expected_zip:
-        raise ValueError("zip archive does not match the exact tag tree")
+    with zipfile.ZipFile(io.BytesIO(expected_zip)) as reference, zipfile.ZipFile(directory / names[1]) as archive:
+        if archive.namelist() != reference.namelist() or archive.comment != reference.comment:
+            raise ValueError("zip archive does not match the exact tag tree")
+        for actual, original in zip(archive.infolist(), reference.infolist()):
+            if (actual.external_attr != original.external_attr
+                    or archive.read(actual) != reference.read(original)):
+                raise ValueError("zip archive does not match the exact tag tree")
     print("PASS: release checksums, tarball and zip match " + commit)
 
 
@@ -86,7 +93,7 @@ def main():
     try:
         operation = build if arguments.command == "build" else verify
         operation(arguments.repository, arguments.tag, arguments.commit, arguments.directory)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         print("Release validation failed: " + str(error), file=sys.stderr)
         return 1
     return 0

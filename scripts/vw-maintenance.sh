@@ -59,10 +59,10 @@ verify_project_object_signature() {
 verify_project_update() {
   local project_root="$1" target_commit="$2"
   local signers="${3:-/etc/vaultwarden-backup/allowed_signers}"
-  local unsigned_base="${4:-d0b98d3794413a047626812444101363ef0040fa}" tag tags tag_object
+  local signed_cutover="${4:-c5b6f12b01c6b0f05af7c86c0b050ff2cd488b0a}" tag tags tag_object
   require_project_signers "$signers" || return 1
-  if [[ "$target_commit" == "$unsigned_base" ]] || ! git -C "$project_root" merge-base --is-ancestor "$unsigned_base" "$target_commit"; then
-    warn "拒绝更新：目标提交不在 v1.7.3 之后的签名更新历史中。"
+  if ! git -C "$project_root" merge-base --is-ancestor "$signed_cutover" "$target_commit"; then
+    warn "拒绝更新：目标提交不在公布的源码签名切换历史中。"
     return 1
   fi
   verify_project_object_signature "$project_root" "$target_commit" commit "$signers" || return 1

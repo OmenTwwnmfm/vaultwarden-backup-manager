@@ -53,12 +53,24 @@ jobs:
         run: python -B scripts/vw-release.py build --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" --directory dist
       - name: Check packed contents
         run: python -B scripts/vw-release.py verify --tag "$RELEASE_TAG" --commit "$RELEASE_COMMIT" --directory dist
+      - name: Extract version release notes
+        shell: bash
+        run: |
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          marker = '## ' + os.environ['RELEASE_TAG'] + ' '
+          changelog = Path('CHANGELOG.md').read_text(encoding='utf-8')
+          section = changelog[changelog.index(marker):].split('\n## ', 1)[0].strip()
+          section += '\n\n精确发布提交为 `' + os.environ['RELEASE_COMMIT'] + '`。\n'
+          Path('release-notes.md').write_text(section + '\n', encoding='utf-8')
+          PY
       - name: Upload to draft and verify downloaded assets
         shell: bash
         run: |
           set -euo pipefail
           test "$(gh api "repos/$GH_REPO/git/ref/tags/$RELEASE_TAG" --jq '.object.sha')" = "$RELEASE_OBJECT"
-          gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --generate-notes
+          gh release create "$RELEASE_TAG" --verify-tag --draft --title "$RELEASE_TAG" --notes-file release-notes.md
           gh release upload "$RELEASE_TAG" dist/*
           mkdir downloaded
           gh release download "$RELEASE_TAG" --dir downloaded

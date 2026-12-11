@@ -54,6 +54,9 @@ git -C "$TMP/origin" commit -S -qam 'Signed update'
 target=$(git -C "$TMP/origin" rev-parse HEAD)
 git -C "$TMP/origin" tag -s -m 'Signed release' v1.8.0
 verify_project_update "$TMP/origin" "$target" "$signers" "$base"
+verify_project_update "$TMP/origin" "$target" "$signers" "$target"
+alternate=$(printf 'Alternate signed legacy descendant\n' | git -C "$TMP/origin" commit-tree -S -p "$base" "$(git -C "$TMP/origin" rev-parse "$target^{tree}")")
+if verify_project_update "$TMP/origin" "$alternate" "$signers" "$target"; then exit 1; fi
 
 eval "$(declare -f verify_project_update | sed '1s/verify_project_update/fixture_verify_project_update/')"
 verify_project_update() { fixture_verify_project_update "$1" "$2" "$signers" "$base"; }

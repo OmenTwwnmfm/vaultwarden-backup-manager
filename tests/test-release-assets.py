@@ -86,6 +86,34 @@ class ReleaseAssetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "zip archive"):
             self.verify()
 
+    def test_zip_compression_can_differ_without_changing_tree_or_modes(self):
+        self.build()
+        name = release.asset_names(self.tag)[1]
+        path = self.assets / name
+        with zipfile.ZipFile(path) as archive:
+            entries = [(info, archive.read(info), info.external_attr) for info in archive.infolist()]
+            comment = archive.comment
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.comment = comment
+            for info, content, attributes in entries:
+                archive.writestr(info, content, compress_type=zipfile.ZIP_STORED)
+                info.external_attr = attributes
+        names = release.asset_names(self.tag)
+        checksums = "".join(release.sha256(self.assets / item) + "  " + item + "\n" for item in names)
+        (self.assets / "SHA256SUMS").write_bytes(checksums.encode("ascii"))
+        self.verify()
+        with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as archive:
+            archive.comment = comment
+            for info, content, attributes in entries:
+                archive.writestr(info, content, compress_type=zipfile.ZIP_STORED)
+                info.external_attr = attributes
+                if info.filename.endswith("run.sh"):
+                    info.external_attr ^= 0o111 << 16
+        checksums = "".join(release.sha256(self.assets / item) + "  " + item + "\n" for item in names)
+        (self.assets / "SHA256SUMS").write_bytes(checksums.encode("ascii"))
+        with self.assertRaisesRegex(ValueError, "zip archive"):
+            self.verify()
+
     def test_moved_tag_version_mismatch_and_invalid_names_are_rejected(self):
         self.build()
         self.git("-c", "tag.gpgsign=false", "tag", "v1.9.0")
