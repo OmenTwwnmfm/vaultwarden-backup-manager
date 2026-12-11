@@ -151,13 +151,17 @@ class DAVHandler(http.server.BaseHTTPRequestHandler):
             return
         root = ET.Element("{DAV:}multistatus")
         if self.headers.get("Depth") == "0":
+            if (not relative and not getattr(self.server, "root_exists", True)) or (relative and relative + "/" not in self.server.collections and relative not in self.server.files):
+                self.send_error(404)
+                return
             response = ET.SubElement(root, "{DAV:}response")
-            ET.SubElement(response, "{DAV:}href").text = urllib.parse.quote(self.server.base)
+            ET.SubElement(response, "{DAV:}href").text = urllib.parse.quote(self.server.base + relative + ("/" if relative and relative + "/" in self.server.collections else ""))
             propstat = ET.SubElement(response, "{DAV:}propstat")
             ET.SubElement(propstat, "{DAV:}status").text = "HTTP/1.1 200 OK"
             prop = ET.SubElement(propstat, "{DAV:}prop")
             resource = ET.SubElement(prop, "{DAV:}resourcetype")
-            ET.SubElement(resource, "{DAV:}collection")
+            if not relative or relative + "/" in self.server.collections:
+                ET.SubElement(resource, "{DAV:}collection")
             self.send_content(207, ET.tostring(root))
             return
         if self.headers.get("Depth") != "1":
@@ -237,6 +241,16 @@ class DAVHandler(http.server.BaseHTTPRequestHandler):
         if not self.authorized():
             return
         name = urllib.parse.unquote(self.path).removeprefix(self.server.base).strip("/") + "/"
+        failures = getattr(self.server, "mkcol_failures", [])
+        if failures:
+            status = failures.pop(0)
+            if getattr(self.server, "mkcol_creates_before_failure", False):
+                if name == "/":
+                    self.server.root_exists = True
+                else:
+                    self.server.collections.add(name)
+            self.send_error(status)
+            return
         if name in getattr(self.server, "collections", set()):
             if not self.path.endswith("/"):
                 self.send_response(301)
@@ -245,7 +259,10 @@ class DAVHandler(http.server.BaseHTTPRequestHandler):
                 return
             self.send_error(405)
             return
-        self.server.collections.add(name)
+        if name == "/":
+            self.server.root_exists = True
+        else:
+            self.server.collections.add(name)
         self.send_content(201)
 
     def do_MOVE(self):
@@ -940,6 +957,190 @@ class WebDAVTests(unittest.TestCase):
         self.assertTrue(collections)
         self.assertTrue(all(path.endswith("/") for path in collections))
         self.assertEqual(self.client.list_archives(), [NAME])
+
+    def test_transient_collection_failure_retries_and_verifies_complete_upload(self):
+        members = storage_layout.members_for(NAME)
+        make_pair(self.directory, members[2], b"encrypted manifest")
+        for signature in members[4:]:
+            (self.directory / signature).write_bytes(b"signature fixture")
+        group = storage_layout.group_name(NAME) + "/"
+        group_path = urllib.parse.quote(self.server.base + group, safe="/")
+        self.server.mkcol_failures = [500]
+        with patch.object(storage_transport.time, "sleep") as sleep, patch.object(
+            self.client, "require_directory", wraps=self.client.require_directory,
+        ) as require_directory:
+            self.client.upload(self.archive)
+        sleep.assert_called_once_with(1)
+        self.assertEqual([call.args for call in require_directory.call_args_list], [(), (group,)])
+        self.assertEqual(
+            [method for method, path in self.server.requests if path == group_path],
+            ["MKCOL", "PROPFIND", "MKCOL"],
+        )
+        self.assertEqual(set(self.server.files), self.remote_keys(NAME))
+        for member in members:
+            remote_name = self.remote_key(NAME, member)
+            self.assertEqual(self.client.remote_digest(remote_name), storage_integrity.file_digest(self.directory / member))
+        self.assertEqual(self.client.list_archives(), [NAME])
+
+    def test_transient_collection_failures_stop_after_three_attempts(self):
+        group = storage_layout.group_name(NAME) + "/"
+        group_path = urllib.parse.quote(self.server.base + group, safe="/")
+        for status in (500, 502, 503, 504):
+            with self.subTest(status=status):
+                self.server.requests.clear()
+                self.server.mkcol_failures = [status] * 3
+                with patch.object(storage_transport.time, "sleep") as sleep:
+                    with self.assertRaises(storage_types.WebDAVStatusError) as failure:
+                        self.client.upload(self.archive)
+                self.assertEqual(failure.exception.status, status)
+                self.assertIn("MKCOL", str(failure.exception))
+                self.assertEqual([call.args for call in sleep.call_args_list], [(1,), (2,)])
+                self.assertEqual(
+                    [method for method, path in self.server.requests if path == group_path],
+                    ["MKCOL", "PROPFIND"] * 3,
+                )
+                self.assertFalse(any(method == "PUT" for method, _ in self.server.requests))
+                self.assertFalse(self.server.files)
+                self.assertEqual(self.archive.read_bytes(), PAYLOAD)
+                storage_integrity.verify_local(self.archive)
+
+    def test_collection_created_before_server_error_is_reconciled(self):
+        group = storage_layout.group_name(NAME) + "/"
+        for directory in (group, ""):
+            with self.subTest(directory=directory):
+                self.server.requests.clear()
+                self.server.files.clear()
+                self.server.collections.clear()
+                self.server.root_exists = bool(directory)
+                self.server.mkcol_failures = [500]
+                self.server.mkcol_creates_before_failure = True
+                with patch.object(storage_transport.time, "sleep") as sleep:
+                    self.client.upload(self.archive)
+                sleep.assert_not_called()
+                created_path = urllib.parse.quote(self.server.base + directory, safe="/")
+                self.assertEqual(
+                    sum(method == "MKCOL" and path == created_path for method, path in self.server.requests),
+                    1,
+                )
+                self.assertTrue(self.server.root_exists)
+                self.assertEqual(set(self.server.files), {
+                    self.remote_key(NAME), self.remote_key(NAME, NAME + ".sha256"),
+                })
+                self.assertEqual(self.client.remote_digest(self.remote_key(NAME)), hashlib.sha256(PAYLOAD).hexdigest())
+
+    def test_failed_collection_probe_does_not_retry_or_upload(self):
+        group = storage_layout.group_name(NAME) + "/"
+        original_propfind = self.client.propfind
+        for directory in (group, ""):
+            for status in (401, 403, 405, 409, 501):
+                with self.subTest(directory=directory, status=status):
+                    self.server.requests.clear()
+                    self.server.root_exists = bool(directory)
+                    self.server.mkcol_failures = [500]
+
+                    def failed_probe(name="", **options):
+                        creation_attempted = any(method == "MKCOL" for method, _ in self.server.requests)
+                        if name == directory and options.get("depth") == 0 and creation_attempted:
+                            raise storage_types.WebDAVStatusError("PROPFIND", status)
+                        return original_propfind(name, **options)
+
+                    with patch.object(self.client, "propfind", side_effect=failed_probe), patch.object(
+                        storage_transport.time, "sleep",
+                    ) as sleep:
+                        with self.assertRaises(storage_types.WebDAVStatusError) as failure:
+                            self.client.upload(self.archive)
+                    self.assertEqual(failure.exception.status, status)
+                    self.assertEqual(failure.exception.method, "PROPFIND")
+                    sleep.assert_not_called()
+                    self.assertEqual(sum(method == "MKCOL" for method, _ in self.server.requests), 1)
+                    self.assertFalse(any(method == "PUT" for method, _ in self.server.requests))
+                    self.assertEqual(self.archive.read_bytes(), PAYLOAD)
+
+    def test_invalid_collection_probe_cannot_accept_server_error(self):
+        group = storage_layout.group_name(NAME) + "/"
+        expected_path = self.server.base + group
+        original_request = self.client.small_request
+        cases = (
+            ("file", expected_path, False, "HTTP/1.1 200 OK"),
+            ("missing href", None, True, "HTTP/1.1 200 OK"),
+            ("empty href", "", True, "HTTP/1.1 200 OK"),
+            ("fragment only", "#", True, "HTTP/1.1 200 OK"),
+            ("query only", "?", True, "HTTP/1.1 200 OK"),
+            ("origin only", urllib.parse.urlunsplit((self.client.parsed.scheme, self.client.parsed.netloc, "", "", "")), True, "HTTP/1.1 200 OK"),
+            ("wrong path", self.server.base + "other/", True, "HTTP/1.1 200 OK"),
+            ("external href", "https://evil.invalid" + expected_path, True, "HTTP/1.1 200 OK"),
+            ("failed properties", expected_path, True, "HTTP/1.1 403 Forbidden"),
+            ("malformed XML", expected_path, True, "HTTP/1.1 200 OK"),
+        )
+        for label, href, collection, property_status in cases:
+            with self.subTest(response=label):
+                self.server.requests.clear()
+                self.server.mkcol_failures = [500]
+                root = ET.Element("{DAV:}multistatus")
+                response = ET.SubElement(root, "{DAV:}response")
+                if href is not None:
+                    ET.SubElement(response, "{DAV:}href").text = href
+                propstat = ET.SubElement(response, "{DAV:}propstat")
+                ET.SubElement(propstat, "{DAV:}status").text = property_status
+                resource = ET.SubElement(ET.SubElement(propstat, "{DAV:}prop"), "{DAV:}resourcetype")
+                if collection:
+                    ET.SubElement(resource, "{DAV:}collection")
+                payload = b"<invalid" if label == "malformed XML" else ET.tostring(root)
+
+                def invalid_probe(method, name="", *args, **options):
+                    if method == "PROPFIND" and name == group and options.get("headers", {}).get("Depth") == "0":
+                        return payload
+                    return original_request(method, name, *args, **options)
+
+                with patch.object(self.client, "small_request", side_effect=invalid_probe), patch.object(
+                    storage_transport.time, "sleep",
+                ) as sleep:
+                    with self.assertRaises((ValueError, ET.ParseError)):
+                        self.client.upload(self.archive)
+                sleep.assert_not_called()
+                self.assertEqual(sum(method == "MKCOL" for method, _ in self.server.requests), 1)
+                self.assertFalse(any(method == "PUT" for method, _ in self.server.requests))
+                self.assertEqual(self.archive.read_bytes(), PAYLOAD)
+
+    def test_group_creation_preserves_normal_and_legacy_status_handling(self):
+        for status in (201, 405, 409, 501):
+            with self.subTest(status=status):
+                self.server.requests.clear()
+                self.server.files.clear()
+                self.server.collections.clear()
+                self.server.mkcol_failures = [] if status == 201 else [status]
+                with patch.object(storage_transport.time, "sleep") as sleep, patch.object(
+                    self.client, "require_directory", wraps=self.client.require_directory,
+                ) as require_directory:
+                    self.client.upload(self.archive)
+                sleep.assert_not_called()
+                self.assertEqual([call.args for call in require_directory.call_args_list], [()])
+                self.assertEqual(sum(method == "MKCOL" for method, _ in self.server.requests), 1)
+                self.assertEqual(self.client.remote_digest(self.remote_key(NAME)), hashlib.sha256(PAYLOAD).hexdigest())
+
+    def test_root_creation_preserves_normal_and_legacy_status_handling(self):
+        for status in (201, 405, 409, 501):
+            with self.subTest(status=status):
+                self.server.requests.clear()
+                self.server.root_exists = False
+                self.server.mkcol_failures = [] if status == 201 else [status]
+                self.server.mkcol_creates_before_failure = status == 405
+                with patch.object(storage_transport.time, "sleep") as sleep:
+                    if status in (201, 405):
+                        self.client.ensure_directory()
+                    elif status == 409:
+                        with self.assertRaisesRegex(ValueError, "上级目录不存在"):
+                            self.client.ensure_directory()
+                    else:
+                        with self.assertRaises(storage_types.WebDAVStatusError) as failure:
+                            self.client.ensure_directory()
+                        self.assertEqual(failure.exception.status, status)
+                sleep.assert_not_called()
+                self.assertEqual(sum(method == "MKCOL" for method, _ in self.server.requests), 1)
+                self.assertEqual(
+                    sum(method == "PROPFIND" for method, _ in self.server.requests),
+                    2 if status in (201, 405) else 1,
+                )
 
     def test_wrong_auth_and_readonly_fail(self):
         bad = storage_webdav.WebDAV(dict(self.config, secret="wrong"))

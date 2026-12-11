@@ -10,7 +10,7 @@
 ![Deploy](https://img.shields.io/badge/deploy-1Panel%20%7C%20Compose%20%7C%20Docker-1677ff)
 ![Encryption](https://img.shields.io/badge/encryption-age-16a34a)
 ![Scheduler](https://img.shields.io/badge/scheduler-systemd-6d28d9)
-[![Version](https://img.shields.io/badge/version-1.8.1-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.8.1)
+[![Version](https://img.shields.io/badge/version-1.8.2-blue)](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/releases/tag/v1.8.2)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Tests](https://github.com/OmenTwwnmfm/vaultwarden-backup-manager/actions/workflows/ci.yml/badge.svg)
 
@@ -30,13 +30,13 @@
 
 **v1.8.0 增加源码签名更新、Release 附件验证和 Git 副本核验提速。** 更新默认要求独立维护者签名，首次从旧版迁移须手动核对公钥并安装源码树外信任文件。30 组小文件的 Windows 清理基准从 82.55 秒降至 0.469 秒，完整备份耗时须按实际环境测量。升级说明与基准方法见[更新日志](CHANGELOG.md)、[维护者签名](docs/维护者签名.md)和[性能优化](docs/性能优化.md)。
 
-v1.8.1 补充公钥使用说明、更新主菜单预览，并修复 Windows 换行配置影响 Release 附件核验、归档默认组写权限影响 root 启动的问题。
+v1.8.2 为 WebDAV 创建目录遇到临时服务端错误增加有限重试。服务端已完成创建但返回错误时，先确认同一路径确为集合再继续上传；持续失败仍保留本地密文和待补传记录。
 
 ## 主菜单预览
 
-![Vaultwarden Backup Manager v1.8.1 主菜单示例，双目标、定时器未安装且备份结果未记录](docs/images/vbm-main-menu.png)
+![Vaultwarden Backup Manager v1.8.2 主菜单示例，双目标、定时器未安装且备份结果未记录](docs/images/vbm-main-menu.png)
 
-上图使用 v1.8.1 的 `render_main_menu()` 和菜单注册表生成，版本更新时间为 2026/12/11 22:20，操作编号连续为 `[01]`–`[23]`。示例设置定时目标为 `both`、定时器未安装、无历史结果，界面状态以实际服务器为准。
+上图使用 v1.8.2 的 `render_main_menu()` 和菜单注册表生成，版本更新时间为 2026/12/11 23:40，操作编号连续为 `[01]`–`[23]`。示例设置定时目标为 `both`、定时器未安装、无历史结果，界面状态以实际服务器为准。
 
 `[10]` 统一管理 GitHub、本地和 WebDAV 历史备份；`[02]` 立即备份和 `[13]` 自动备份均支持 GitHub、WebDAV 或双目标。选择 `both` 后共用一次快照，依次上传并核验两端，两端均成功才报告整体成功。`[21]` 同步后台脚本，`[22]` 验签更新源码并同步后台脚本。临时执行一次双目标备份后，定时任务继续使用 `[13]` 保存的目标。
 
@@ -388,7 +388,7 @@ GitHub 历史只增不减，删除备份不会缩小仓库。`[03]` 和 `vbm sta
 
 **VPS 错过 05:20 备份怎么办？** systemd timer 使用 `Persistent=true`，下次开机时会补执行错过的触发时间。可通过 `systemctl list-timers --all` 查看计划。
 
-**GitHub 或 WebDAV 上传失败怎么办？** GitHub 工作器会按配置重试，失败密文保留在本地备份目录，可从菜单 `[12]` 补传 WebDAV。查看 `/var/log/vaultwarden-backup.log`，检查凭据、网络和远端容量。
+**GitHub 或 WebDAV 上传失败怎么办？** GitHub 工作器会按配置重试。WebDAV 创建目录返回 HTTP 500、502、503 或 504 时，先检查目录是否已成功创建；仍不存在时最多尝试三次，重试前分别等待 1 秒、2 秒。持续失败时密文和待补传记录保留，可从菜单 `[12]` 选择已有备份补传。查看 `/var/log/vaultwarden-backup.log` 和 WebDAV 服务端日志，检查网络、目录权限和容量。
 
 **可以只备份 db.sqlite3 吗？** 不建议。附件和 Send 文件位于文件系统中，必须备份整个 `/data`。
 

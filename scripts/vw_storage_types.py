@@ -13,6 +13,7 @@ MANIFEST_LIMIT = 1024 * 1024
 
 class WebDAVStatusError(ValueError):
     def __init__(self, method, status):
+        self.method = method
         self.status = status
         super().__init__(f"WebDAV {method} 返回 HTTP {status}")
 

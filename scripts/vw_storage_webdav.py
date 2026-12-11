@@ -164,9 +164,9 @@ class WebDAV(WebDAVTransport):
             remote_prefix = ""
         else:
             try:
-                self.small_request("MKCOL", remote_prefix)
+                self.create_directory(remote_prefix)
             except WebDAVStatusError as create_error:
-                if create_error.status not in (405, 409, 501):
+                if create_error.method != "MKCOL" or create_error.status not in (405, 409, 501):
                     raise
         pairs = [(members[0], members[1])]
         manifest, manifest_checksum = (archive.parent / member for member in members[2:4])

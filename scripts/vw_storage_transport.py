@@ -113,27 +113,54 @@ class WebDAVTransport:
         path = urllib.parse.unquote(href.path)
         return path if path.startswith("/") else base + path
 
-    def ensure_directory(self):
-        try:
-            root = self.propfind(depth=0)
-        except WebDAVStatusError as error:
-            if error.status != 404:
-                raise
-            try:
-                self.small_request("MKCOL")
-            except WebDAVStatusError as create_error:
-                if create_error.status == 409:
-                    raise ValueError("WebDAV 上级目录不存在：请先在 WebDAV 服务端创建所填写的目录，工具只会在其下自动创建 vbm 子目录") from create_error
-                if create_error.status != 405:
-                    raise
-            root = self.propfind(depth=0)
-        expected = urllib.parse.unquote(self.path).rstrip("/")
+    def require_directory(self, name=""):
+        root = self.propfind(name, depth=0)
+        expected = urllib.parse.unquote(self.path + name).rstrip("/")
         for entry in root.findall("{DAV:}response"):
+            if not urllib.parse.urlsplit(entry.findtext("{DAV:}href", "")).path:
+                continue
             path = self.response_path(entry, expected + "/")
             resource = response_properties(entry).get("{DAV:}resourcetype")
             if path is not None and path.rstrip("/") == expected and resource is not None and resource.find("{DAV:}collection") is not None:
                 return
-        raise ValueError("WebDAV vbm 目录不存在或不是集合")
+        raise ValueError("WebDAV 目录不存在或不是集合")
+
+    def create_directory(self, name=""):
+        for attempt in range(3):
+            try:
+                self.small_request("MKCOL", name)
+                return
+            except WebDAVStatusError as create_error:
+                if create_error.status not in (500, 502, 503, 504):
+                    raise
+                try:
+                    self.require_directory(name)
+                    return
+                except WebDAVStatusError as probe_error:
+                    if probe_error.status != 404:
+                        raise
+                    if attempt == 2:
+                        raise create_error from probe_error
+                delay = attempt + 1
+                print(f"WebDAV 创建目录暂时失败（HTTP {create_error.status}），{delay} 秒后重试（{attempt + 2}/3）。", file=sys.stderr)
+                time.sleep(delay)
+
+    def ensure_directory(self):
+        try:
+            self.require_directory()
+        except WebDAVStatusError as error:
+            if error.status != 404:
+                raise
+            try:
+                self.create_directory()
+            except WebDAVStatusError as create_error:
+                if create_error.method != "MKCOL":
+                    raise
+                if create_error.status == 409:
+                    raise ValueError("WebDAV 上级目录不存在：请先在 WebDAV 服务端创建所填写的目录，工具只会在其下自动创建 vbm 子目录") from create_error
+                if create_error.status != 405:
+                    raise
+            self.require_directory()
 
     def directory_members(self, *, temporary=False, include_size=False):
         names, collections = {}, [""]
