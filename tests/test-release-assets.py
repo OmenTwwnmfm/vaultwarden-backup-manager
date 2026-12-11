@@ -79,24 +79,31 @@ class ReleaseAssetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "exactly"):
             self.verify()
 
-    def test_archive_contents_ignore_local_crlf_conversion(self):
+    def test_archive_contents_and_modes_ignore_local_git_configuration(self):
         self.git("config", "core.autocrlf", "true")
         self.git("config", "core.eol", "crlf")
+        self.git("config", "tar.umask", "0000")
         self.build()
         self.verify()
         names = release.asset_names(self.tag)
         prefix = "vaultwarden-backup-manager-" + self.tag + "/"
         with gzip.open(self.assets / names[0], "rb") as archive:
             tar_bytes = archive.read()
-        reference = self.git("-c", "core.autocrlf=false", "-c", "core.eol=lf", "archive",
+        reference = self.git("-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "tar.umask=0022", "archive",
                              "--format=tar", "--prefix=" + prefix, self.commit)
         self.assertEqual(tar_bytes, reference)
         with tarfile.open(fileobj=io.BytesIO(tar_bytes)) as archive:
             self.assertEqual(archive.extractfile(prefix + "README.md").read(), b"Release fixture\n")
+            for member in archive.getmembers():
+                self.assertEqual(member.mode & 0o022, 0, member.name)
+            self.assertEqual(archive.getmember(prefix + "run.sh").mode & 0o777, 0o755)
         with zipfile.ZipFile(self.assets / names[1]) as archive:
             self.assertEqual(archive.read(prefix + "README.md"), b"Release fixture\n")
+            for member in archive.infolist():
+                self.assertEqual((member.external_attr >> 16) & 0o022, 0, member.filename)
         self.git("config", "core.autocrlf", "false")
         self.git("config", "core.eol", "lf")
+        self.git("config", "tar.umask", "0027")
         self.verify()
 
     def test_forged_zip_and_recomputed_checksum_still_fail_tree_check(self):

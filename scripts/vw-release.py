@@ -11,7 +11,7 @@ import zipfile
 
 
 def git(repository, *arguments):
-    return subprocess.check_output(["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf",
+    return subprocess.check_output(["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "tar.umask=0022",
                                     "-C", str(repository), *arguments])
 
 
@@ -47,7 +47,7 @@ def build(repository, tag, expected, directory):
     names = asset_names(tag)
     for name, archive_format in zip(names, ("tar.gz", "zip")):
         with (directory / name).open("xb") as output:
-            subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf",
+            subprocess.run(["git", "-c", "core.autocrlf=false", "-c", "core.eol=lf", "-c", "tar.umask=0022",
                             "-C", str(repository), "archive", "--format=" + archive_format,
                             "--prefix=" + prefix, commit], stdout=output, check=True)
     content = "".join(sha256(directory / name) + "  " + name + "\n" for name in names)
