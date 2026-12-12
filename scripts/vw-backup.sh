@@ -205,6 +205,67 @@ MANIFEST_VERIFIED=false
 FINAL_STATUS="failed"
 FAILURE_REASON="backup aborted"
 ALERT_REPEAT_SECONDS=$((24 * 3600))
+declare -A upload_pids=() upload_births=() upload_logs=()
+targets=()
+upload_starting=false
+upload_pending_signal=""
+upload_pending_exit=0
+
+upload_process_birth() {
+  local process_stat
+  local -a fields
+  [[ "$OSTYPE" == linux* && -r "/proc/$1/stat" ]] || return 1
+  read -r process_stat < "/proc/$1/stat" || return 1
+  read -r -a fields <<< "${process_stat##*) }"
+  printf '%s' "${fields[19]}"
+}
+
+signal_upload_group() {
+  local target="$1" signal="$2" pid="${upload_pids[$1]}" birth
+  if birth=$(upload_process_birth "$pid"); then
+    [[ "$birth" == "${upload_births[$target]}" ]] || return 0
+  fi
+  kill -s "$signal" -- "-$pid" 2>/dev/null || true
+}
+
+print_upload_log() {
+  local target="$1" log="${upload_logs[$1]:-}"
+  unset 'upload_logs[$target]'
+  [[ -z "$log" ]] || cat -- "$log"
+}
+
+cancel_uploads() {
+  local target attempt alive
+  for target in "${!upload_pids[@]}"; do signal_upload_group "$target" TERM; done
+  # Timeout supervisors need a short grace period to reap their own sessions.
+  for ((attempt = 0; attempt < 50; attempt++)); do
+    alive=0
+    for target in "${!upload_pids[@]}"; do
+      if kill -0 -- "-${upload_pids[$target]}" 2>/dev/null; then alive=1; fi
+    done
+    (( alive != 0 )) || break
+    sleep 0.02
+  done
+  for target in "${!upload_pids[@]}"; do
+    signal_upload_group "$target" KILL
+    wait "${upload_pids[$target]}" 2>/dev/null || true
+    unset 'upload_pids[$target]' 'upload_births[$target]'
+  done
+  for target in "${targets[@]}"; do print_upload_log "$target"; done
+}
+
+backup_signal() {
+  local signal="$1" status="$2"
+  if [[ "$upload_starting" == true ]]; then
+    if [[ -z "$upload_pending_signal" ]]; then
+      upload_pending_signal="$signal"
+      upload_pending_exit="$status"
+    fi
+    return 0
+  fi
+  FAILURE_REASON="backup interrupted by SIG$signal"
+  exit "$status"
+}
 
 wait_container_healthy() {
   local name="$1" timeout_s="${2:-120}" delay_s="${3:-2}" consecutive="${4:-2}"
@@ -292,6 +353,7 @@ on_exit() {
   trap - EXIT
   trap '' INT TERM HUP
   set +e
+  cancel_uploads
   if [[ "$STOPPED" == 1 || "${VW_CONTAINER_STOPPED_BY_HELPER:-0}" == 1 ]]; then
     CONTAINER="${VW_DETECTED_CONTAINER:-$CONTAINER}"
     echo "CRITICAL: attempting to restart Vaultwarden after backup error..."
@@ -368,9 +430,9 @@ on_exit() {
   exit "$rc"
 }
 trap on_exit EXIT
-trap 'FAILURE_REASON="backup interrupted by SIGINT"; exit 130' INT
-trap 'FAILURE_REASON="backup interrupted by SIGTERM"; exit 143' TERM
-trap 'FAILURE_REASON="backup interrupted by SIGHUP"; exit 129' HUP
+trap 'backup_signal INT 130' INT
+trap 'backup_signal TERM 143' TERM
+trap 'backup_signal HUP 129' HUP
 mkdir -m 700 "$TMP_ROOT/digests"
 export VBM_DIGEST_CACHE_DIR="$TMP_ROOT/digests"
 write_result running "backup started" || { FAILURE_REASON="could not record run state"; exit 1; }
@@ -554,6 +616,92 @@ try_pending_upload() {
   fi
   echo "Upload to $target failed, pending: ${marker##*/}"
   return 1
+}
+
+run_current_upload() {
+  local target="$1" status=0
+  if [[ "$target" == github ]]; then
+    vw_perf_stage_begin "github_sync_retention_push_verify"
+  else
+    vw_perf_stage_begin "webdav_upload_readback_verify"
+  fi
+  try_pending_upload "$target" "$STATE_DIR/pending/$target/$FILENAME" || status=$?
+  if (( status == 0 )); then
+    vw_perf_stage_end success "$SIZE_BYTES"
+  else
+    vw_perf_stage_end failed "$SIZE_BYTES"
+  fi
+  return "$status"
+}
+
+run_parallel_upload() {
+  trap - EXIT
+  trap 'vw_perf_stage_end interrupted "$SIZE_BYTES"; exit 130' INT
+  trap 'vw_perf_stage_end interrupted "$SIZE_BYTES"; exit 143' TERM
+  trap 'vw_perf_stage_end interrupted "$SIZE_BYTES"; exit 129' HUP
+  set +m
+  local target="$1" status=0
+  unset VW_PERF_CURRENT_STAGE VW_PERF_STAGE_START_MS
+  if [[ "$OSTYPE" == linux* ]]; then
+    # Keep the current supervisor contract within this task, including a signal
+    # that arrives while Popen has launched its session but has not returned.
+    vw_timeout() {
+      python3 -c '
+import os
+import signal
+import subprocess
+import sys
+
+process = None
+starting = True
+pending_signal = 0
+def stop(signum, frame):
+    global pending_signal
+    if starting:
+        pending_signal = pending_signal or signum
+        return
+    if process is not None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    raise SystemExit(128 + signum)
+
+for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+    signal.signal(signum, stop)
+try:
+    process = subprocess.Popen(sys.argv[2:], start_new_session=True)
+    starting = False
+    if pending_signal:
+        stop(pending_signal, None)
+    try:
+        status = process.wait(timeout=float(sys.argv[1]))
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+        status = 124
+    sys.exit(status if status >= 0 else 128 - status)
+except OSError as error:
+    if pending_signal:
+        sys.exit(128 + pending_signal)
+    print("Bounded command failed:", type(error).__name__, file=sys.stderr)
+    sys.exit(125)
+finally:
+    if process is not None and process.poll() is None:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+' "$@"
+    }
+    export -f vw_timeout
+  fi
+  run_current_upload "$target" || status=$?
+  exit "$status"
 }
 
 prune_github_retention() (
@@ -772,14 +920,32 @@ fi
 for target in "${targets[@]}"; do
   touch "$STATE_DIR/pending/$target/$FILENAME"
 done
+if (( ${#targets[@]} > 1 )); then
+  upload_monitor=false
+  [[ "$-" != *m* ]] || upload_monitor=true
+  for target in "${targets[@]}"; do
+    upload_logs[$target]="$TMP_ROOT/upload-$target.log"
+    upload_starting=true
+    set -m
+    run_parallel_upload "$target" > "${upload_logs[$target]}" 2>&1 &
+    upload_pids[$target]=$!
+    upload_births[$target]=$(upload_process_birth "${upload_pids[$target]}" || true)
+    [[ "$upload_monitor" == true ]] || set +m
+    upload_starting=false
+    if [[ -n "$upload_pending_signal" ]]; then
+      backup_signal "$upload_pending_signal" "$upload_pending_exit"
+    fi
+  done
+fi
 for target in "${targets[@]}"; do
-  if [[ "$target" == github ]]; then
-    vw_perf_stage_begin "github_sync_retention_push_verify"
-  else
-    vw_perf_stage_begin "webdav_upload_readback_verify"
-  fi
   upload_rc=0
-  try_pending_upload "$target" "$STATE_DIR/pending/$target/$FILENAME" || upload_rc=$?
+  if (( ${#targets[@]} > 1 )); then
+    wait "${upload_pids[$target]}" || upload_rc=$?
+    unset 'upload_pids[$target]' 'upload_births[$target]'
+    print_upload_log "$target"
+  else
+    run_current_upload "$target" || upload_rc=$?
+  fi
   if (( upload_rc == 0 )); then
     if [[ "$target" == github ]]; then
       REMOTE_VERIFIED_GITHUB=true
@@ -787,10 +953,8 @@ for target in "${targets[@]}"; do
       REMOTE_VERIFIED_WEBDAV=true
     fi
     [[ "$target" != "$UPLOAD_TARGET" ]] || REMOTE_VERIFIED=true
-    vw_perf_stage_end success "$SIZE_BYTES"
   else
     current_upload_failed[$target]=1
-    vw_perf_stage_end failed "$SIZE_BYTES"
     if [[ "$target" == "$UPLOAD_TARGET" ]]; then
       (( upload_rc != 3 )) || PRIMARY_REJECTED=true
     elif (( upload_rc == 3 )); then

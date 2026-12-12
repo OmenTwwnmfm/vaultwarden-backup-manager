@@ -7,8 +7,13 @@ export VW_PERF_FILE="$TMP/performance.tsv"
 export VW_PERF_LOCK_FILE="$TMP/performance.lock"
 export PYTHONUTF8=1
 mkdir -p "$TMP/bin"
+VW_TEST_REAL_FLOCK="$(command -v flock || true)"
+export VW_TEST_REAL_FLOCK
 cat > "$TMP/bin/flock" <<'FAKEFLOCK'
 #!/usr/bin/env bash
+if [[ "${VW_TEST_CONCURRENT_FLOCK:-0}" == 1 && "$OSTYPE" == linux* ]]; then
+  exec "$VW_TEST_REAL_FLOCK" "$@"
+fi
 exit 0
 FAKEFLOCK
 VW_TEST_REAL_PYTHON="$(command -v python || command -v python3)"
@@ -49,6 +54,47 @@ expected = {"container_stop", "sqlite_quick_check", "snapshot_tar_age", "contain
 assert expected.issubset({r["stage"] for r in rows}), rows
 print("PASS: performance initialization, split stages, and total row")
 PY
+original_perf_file="$VW_PERF_FILE"
+VW_PERF_FILE="$TMP/concurrent.tsv"
+export VW_PERF_FILE VW_TEST_CONCURRENT_FLOCK=1
+vw_perf_init backup test-parallel-run
+parallel_stage() (
+  local target="$1" peer="$2" stage="$3" attempt
+  unset VW_PERF_CURRENT_STAGE VW_PERF_STAGE_START_MS
+  vw_perf_stage_begin "$stage"
+  touch "$TMP/$target.started"
+  for ((attempt = 0; attempt < 500; attempt++)); do
+    if [[ -f "$TMP/$peer.started" ]]; then
+      vw_perf_stage_end success 1234
+      exit
+    fi
+    sleep 0.01
+  done
+  echo "FAIL: parallel performance stage did not overlap its peer" >&2
+  exit 1
+)
+parallel_stage github webdav github_sync_retention_push_verify &
+github_pid=$!
+parallel_stage webdav github webdav_upload_readback_verify &
+webdav_pid=$!
+wait "$github_pid"
+wait "$webdav_pid"
+vw_perf_finish success
+python3 - "$VW_PERF_FILE" <<'PY'
+import csv
+from pathlib import Path
+import sys
+
+with Path(sys.argv[1]).open(encoding="utf-8", newline="") as handle:
+    rows = list(csv.reader(handle, delimiter="\t"))
+assert all(len(row) == 7 for row in rows), rows
+stages = [row[3] for row in rows[1:]]
+assert sorted(stages) == sorted(["github_sync_retention_push_verify", "webdav_upload_readback_verify", "TOTAL"]), rows
+assert all(row[1:3] == ["backup", "test-parallel-run"] and row[5] == "success" for row in rows[1:]), rows
+print("PASS: concurrent performance stages retain seven columns, shared run ID, and one parent TOTAL")
+PY
+VW_PERF_FILE="$original_perf_file"
+export VW_PERF_FILE VW_TEST_CONCURRENT_FLOCK=0
 # Assert that production workers actually instrument the stages being tested.
 for stage in container_stop sqlite_quick_check snapshot_tar_age container_start_command container_health_check_wait; do
   grep -q "vw_perf_stage_begin \"$stage\"" "$ROOT/scripts/vw-backup.sh" || {
