@@ -2,6 +2,7 @@
 # Non-interactive worker used by systemd timer and manual manager actions.
 set -Eeuo pipefail
 umask 077
+unset VBM_DIGEST_CACHE_DIR
 
 CONFIG_FILE="${VW_CONFIG_FILE:-/etc/vaultwarden-backup.conf}"
 LOG_FILE="${VW_LOG_FILE:-/var/log/vaultwarden-backup.log}"
@@ -370,6 +371,8 @@ trap on_exit EXIT
 trap 'FAILURE_REASON="backup interrupted by SIGINT"; exit 130' INT
 trap 'FAILURE_REASON="backup interrupted by SIGTERM"; exit 143' TERM
 trap 'FAILURE_REASON="backup interrupted by SIGHUP"; exit 129' HUP
+mkdir -m 700 "$TMP_ROOT/digests"
+export VBM_DIGEST_CACHE_DIR="$TMP_ROOT/digests"
 write_result running "backup started" || { FAILURE_REASON="could not record run state"; exit 1; }
 if [[ -e "$OUTPUT" || -e "$MANIFEST_OUTPUT" ]]; then
   FAILURE_REASON="output filename already exists; refusing to overwrite an earlier artifact"
@@ -621,24 +624,46 @@ fi
 vw_perf_stage_begin "snapshot_tar_age"
 echo "Creating encrypted complete /data snapshot..."
 OUTPUT_CREATED=true
+snapshot_integrity() {
+  vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" python3 -c '
+from pathlib import Path
+import runpy
+import sys
+
+try:
+    runpy.run_path(sys.argv[1])["load_main"]()
+    integrity = sys.modules["vw_storage_integrity"]
+    if sys.argv[2] == "write":
+        integrity.write_snapshot(Path(sys.argv[3]), sys.stdin.buffer)
+    else:
+        integrity.verify_snapshot(Path(sys.argv[3]))
+except (OSError, ValueError) as error:
+    detail = str(error) if isinstance(error, ValueError) else type(error).__name__
+    print(f"[错误] {detail}", file=sys.stderr)
+    sys.exit(1)
+' "$STORAGE_TOOL" "$1" "$OUTPUT"
+}
 create_encrypted_snapshot() {
-  local -a pipe_status=(0 0) tar_args=(--numeric-owner)
+  local -a pipe_status=(0 0 0) tar_args=(--numeric-owner)
   if [[ "$SNAPSHOT_MODE" == online ]]; then
     tar_args+=(--exclude='./db.sqlite3' --exclude='./db.sqlite3-*')
   fi
   tar_args+=(-czpf - -C "$DATA_DIR" .)
   [[ "$SNAPSHOT_MODE" != online ]] || tar_args+=(-C "$SNAPSHOT_SOURCE" db.sqlite3)
-  vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" tar "${tar_args[@]}" | vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" age -r "$AGE_RECIPIENT" -o "$OUTPUT" || pipe_status=("${PIPESTATUS[@]}")
+  vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" tar "${tar_args[@]}" |
+    vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" age -r "$AGE_RECIPIENT" -o - |
+    snapshot_integrity write || pipe_status=("${PIPESTATUS[@]}")
   SNAPSHOT_TAR_RC="${pipe_status[0]:-1}"
   SNAPSHOT_AGE_RC="${pipe_status[1]:-1}"
-  [[ "$SNAPSHOT_TAR_RC" == 0 && "$SNAPSHOT_AGE_RC" == 0 ]]
+  SNAPSHOT_WRITE_RC="${pipe_status[2]:-1}"
+  [[ "$SNAPSHOT_TAR_RC" == 0 && "$SNAPSHOT_AGE_RC" == 0 && "$SNAPSHOT_WRITE_RC" == 0 ]]
 }
 snapshot_attempt=1
 while ! create_encrypted_snapshot; do
-  rm -f -- "$OUTPUT"
+  rm -f -- "$OUTPUT" "$OUTPUT.sha256"
   # GNU tar exits 1 when a file changed while it was read. That can only
   # happen in online mode; retry once, then fail with an actionable reason.
-  if [[ "$SNAPSHOT_MODE" == online && "$SNAPSHOT_TAR_RC" == 1 && "$SNAPSHOT_AGE_RC" == 0 ]]; then
+  if [[ "$SNAPSHOT_MODE" == online && "$SNAPSHOT_TAR_RC" == 1 && "$SNAPSHOT_AGE_RC" == 0 && "$SNAPSHOT_WRITE_RC" == 0 ]]; then
     if (( snapshot_attempt < 2 )); then
       echo "WARNING: files under /data changed while the online snapshot was read (tar exit 1); retrying once."
       snapshot_attempt=$((snapshot_attempt + 1))
@@ -647,8 +672,10 @@ while ! create_encrypted_snapshot; do
     FAILURE_REASON="online snapshot failed twice because files under /data changed during tar (exit 1); online mode only guarantees the database, set SNAPSHOT_MODE=stop in the backup policy menu for a consistent snapshot"
   elif [[ "$SNAPSHOT_TAR_RC" != 0 ]]; then
     FAILURE_REASON="tar failed while creating the /data snapshot (exit $SNAPSHOT_TAR_RC)"
-  else
+  elif [[ "$SNAPSHOT_AGE_RC" != 0 ]]; then
     FAILURE_REASON="age encryption of the /data snapshot failed (exit $SNAPSHOT_AGE_RC)"
+  else
+    FAILURE_REASON="snapshot SHA256 validation failed or timed out"
   fi
   echo "ERROR: $FAILURE_REASON"
   exit 1
@@ -662,7 +689,7 @@ SNAPSHOT_CREATED=true
 SIZE_BYTES=$(stat -c '%s' "$OUTPUT")
 HEADER=$(head -n 1 "$OUTPUT" 2>/dev/null || true)
 [[ "$HEADER" == "age-encryption.org/v1" ]] || { FAILURE_REASON="output is not a valid age file header"; exit 1; }
-(cd "$BACKUP_GROUP_DIR" && vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" sha256sum "$FILENAME" > "$FILENAME.sha256" && vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" sha256sum -c "$FILENAME.sha256") || { FAILURE_REASON="snapshot SHA256 validation failed or timed out"; exit 1; }
+snapshot_integrity verify || { FAILURE_REASON="snapshot SHA256 validation failed or timed out"; exit 1; }
 LOCAL_VERIFIED=true
 touch "$STATE_DIR/local-snapshot"
 write_result running "encrypted snapshot created and SHA256 verified" || { FAILURE_REASON="could not persist snapshot result state"; exit 1; }
@@ -730,8 +757,9 @@ if ! age -r "$AGE_RECIPIENT" -o "$MANIFEST_OUTPUT" "$MANIFEST_PLAIN"; then FAILU
 [[ -s "$MANIFEST_OUTPUT" ]] || { FAILURE_REASON="encrypted deployment manifest is empty"; exit 1; }
 MANIFEST_COMPLETE=true
 
-(cd "$BACKUP_GROUP_DIR" && sha256sum "$FILENAME" > "$FILENAME.sha256" && sha256sum "$MANIFEST_FILENAME" > "$MANIFEST_FILENAME.sha256")
-(cd "$BACKUP_GROUP_DIR" && sha256sum -c "$FILENAME.sha256" && sha256sum -c "$MANIFEST_FILENAME.sha256")
+(cd "$BACKUP_GROUP_DIR" && sha256sum "$MANIFEST_FILENAME" > "$MANIFEST_FILENAME.sha256")
+snapshot_integrity verify
+(cd "$BACKUP_GROUP_DIR" && sha256sum -c "$MANIFEST_FILENAME.sha256")
 LOCAL_VERIFIED=true
 MANIFEST_VERIFIED=true
 python3 "$STORAGE_TOOL" sign "$OUTPUT" && python3 "$STORAGE_TOOL" sign "$MANIFEST_OUTPUT" || { FAILURE_REASON="backup signing failed; local ciphertext retained"; exit 1; }

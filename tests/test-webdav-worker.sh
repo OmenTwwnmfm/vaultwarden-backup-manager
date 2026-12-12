@@ -45,8 +45,13 @@ DOCKER
 cat > "$TMP/bin/age" <<'AGE'
 #!/usr/bin/env bash
 [[ "$1" == -r && "$3" == -o ]] || exit 1
-printf 'age-encryption.org/v1\n' > "$4"
-if [[ $# == 5 ]]; then cat "$5" >> "$4"; else cat >> "$4"; fi
+if [[ "$4" == - ]]; then
+  printf 'age-encryption.org/v1\n'
+  cat
+else
+  printf 'age-encryption.org/v1\n' > "$4"
+  if [[ $# == 5 ]]; then cat "$5" >> "$4"; else cat >> "$4"; fi
+fi
 AGE
 cat > "$TMP/bin/sqlite3" <<'SQLITE'
 #!/usr/bin/env bash

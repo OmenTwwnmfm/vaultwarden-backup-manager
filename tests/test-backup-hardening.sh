@@ -58,8 +58,13 @@ DOCKER
 cat > "$TMP/bin/age" <<'AGE'
 #!/usr/bin/env bash
 [[ "$1" == -r && "$3" == -o ]] || exit 1
-printf 'age-encryption.org/v1\n' > "$4"
-if [[ $# == 5 ]]; then cat "$5" >> "$4"; else cat >> "$4"; fi
+if [[ "$4" == - ]]; then
+  printf 'age-encryption.org/v1\n'
+  cat
+else
+  printf 'age-encryption.org/v1\n' > "$4"
+  if [[ $# == 5 ]]; then cat "$5" >> "$4"; else cat >> "$4"; fi
+fi
 exit "${VW_TEST_AGE_FAIL:-0}"
 AGE
 cat > "$TMP/bin/tar" <<'TAR'
@@ -94,6 +99,15 @@ VW_TEST_REAL_PYTHON="$(command -v python || command -v python3)"
 export VW_TEST_REAL_PYTHON
 cat > "$TMP/bin/python3" <<'PYTHON'
 #!/usr/bin/env bash
+if [[ "$1" == -c && "${4:-}" == write ]]; then
+  if [[ "${VW_TEST_WRITER_FAIL:-0}" == 1 || "${VW_TEST_BLOCK:-}" == writer ]]; then
+    cat >/dev/null
+    printf 'partial archive\n' > "$5"
+    printf 'partial checksum\n' > "$5.sha256"
+    [[ "${VW_TEST_BLOCK:-}" != writer ]] || sleep 10
+    exit 1
+  fi
+fi
 case "$1" in
   *vw-storage.py)
     case "$2" in
@@ -164,6 +178,22 @@ grep -Fq 'age encryption of the /data snapshot failed' "$LOG" || fail 'age failu
 if grep -Fq 'retrying once' "$LOG"; then fail 'age failure was retried as tar file change'; fi
 [[ -z "$(find "$TMP/age-fail/backups" -name 'vw-*.tar.gz.age' -print)" ]] || fail 'incomplete age output was kept'
 
+for mode in stop online; do
+  write_config "writer-fail-$mode" "SNAPSHOT_MODE=$mode"
+  LOG="$TMP/writer-fail-$mode/log"
+  rm -f "$TMP/tar-count"
+  if VW_TEST_WRITER_FAIL=1 VW_TEST_TAR_FAILS=1 run_worker "writer-fail-$mode" webdav "writer-fail-$mode"; then
+    fail "writer failure was accepted in $mode mode"
+  fi
+  if grep -Fq 'retrying once' "$LOG"; then fail 'writer failure was retried as an online tar change'; fi
+  grep -Fxq 'STATUS=failed' "$TMP/writer-fail-$mode/state/last-result.env" || fail 'writer failure not recorded'
+  if [[ "$mode" == stop ]]; then
+    grep -Fxq 'SERVICE_RESTORED=true' "$TMP/writer-fail-$mode/state/last-result.env" || fail 'writer failure did not restore service'
+  fi
+  [[ -z "$(find "$TMP/writer-fail-$mode/backups" -type f -print)" ]] || fail 'writer failure retained incomplete output'
+done
+rm -f "$TMP/tar-count"
+
 # 3. GitHub primary: an archive larger than MAX_FILE_MIB is never queued for retry.
 write_config oversize 'BACKUP_TARGET=github' 'MAX_FILE_MIB=1' 'GITHUB_BRANCH=main' \
   "GITHUB_REPO=git@github.com:example/backups.git" "GITHUB_SSH_KEY=$TMP/oversize/key"
@@ -211,7 +241,7 @@ for failure in RESULT CLEANUP; do
   compgen -G "$TMP/$name/backups/vw-*/vw-*.tar.gz.age" >/dev/null || fail "$failure failure removed verified ciphertext"
 done
 
-for blocked in sqlite tar start; do
+for blocked in sqlite tar writer start; do
   write_config "timeout-$blocked" 'DOCKER_TIMEOUT_SECONDS=1' 'SQLITE_TIMEOUT_SECONDS=1' 'SNAPSHOT_TIMEOUT_SECONDS=1'
   LOG="$TMP/timeout-$blocked/log"
   if VW_TEST_BLOCK="$blocked" run_worker "timeout-$blocked" webdav "timeout-$blocked"; then fail "$blocked timeout was accepted"; fi
@@ -221,6 +251,9 @@ for blocked in sqlite tar start; do
     grep -Fq 'attempting to restart' "$LOG" || fail 'start timeout did not attempt recovery'
   else
     grep -Fxq 'SERVICE_RESTORED=true' "$TMP/timeout-$blocked/state/last-result.env" || fail "$blocked timeout failed to recover service"
+  fi
+  if [[ "$blocked" == writer ]]; then
+    [[ -z "$(find "$TMP/timeout-writer/backups" -type f -print)" ]] || fail 'writer timeout retained incomplete output'
   fi
 done
 

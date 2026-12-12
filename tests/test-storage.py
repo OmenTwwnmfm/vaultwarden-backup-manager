@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import redirect_stdout
 from datetime import datetime, timezone
 import hashlib
 import http.server
+import io
 import json
 import os
 from pathlib import Path
@@ -53,6 +56,19 @@ class ModuleLoadingTests(unittest.TestCase):
             result = subprocess.run([sys.executable, str(directory / "vw-storage.py"), "--help"], cwd=ROOT, capture_output=True)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertNotIn(b"cached bytecode executed", result.stderr)
+            operation = (
+                "import io, runpy, sys; from pathlib import Path; "
+                'runpy.run_path(sys.argv[1])["load_main"](); '
+                'integrity = sys.modules["vw_storage_integrity"]; '
+                'integrity.write_snapshot(Path(sys.argv[2]), io.BytesIO(b"age-encryption.org/v1\\nbytes")); '
+                "integrity.verify_snapshot(Path(sys.argv[2]))"
+            )
+            result = subprocess.run(
+                [sys.executable, "-B", "-c", operation, str(directory / "vw-storage.py"), str(directory / NAME)],
+                cwd=ROOT, capture_output=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout.strip(), (NAME + ": OK").encode())
 
     def test_complete_install_runs_from_other_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -115,6 +131,219 @@ def make_signing_fixture(directory):
     (directory / "allowed_signers").write_text(
         "vbm-backup " + public_key.read_text(encoding="ascii"), encoding="ascii"
     )
+
+
+class SnapshotIntegrityTests(unittest.TestCase):
+    def test_streamed_snapshot_has_a_verified_checksum_and_original_output(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / NAME
+            storage_integrity.write_snapshot(archive, io.BytesIO(PAYLOAD))
+            self.assertEqual(archive.read_bytes(), PAYLOAD)
+            self.assertEqual(
+                Path(str(archive) + ".sha256").read_text(encoding="ascii"),
+                hashlib.sha256(PAYLOAD).hexdigest() + "  " + NAME + "\n",
+            )
+            output = io.StringIO()
+            with redirect_stdout(output):
+                storage_integrity.verify_snapshot(archive)
+            self.assertEqual(output.getvalue(), NAME + ": OK\n")
+            archive.write_bytes(PAYLOAD + b"changed after write")
+            with self.assertRaisesRegex(ValueError, "SHA256 不匹配"):
+                storage_integrity.verify_snapshot(archive)
+
+    def test_failed_stream_removes_only_the_new_snapshot(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / NAME
+            source = Mock()
+            source.read.side_effect = [PAYLOAD, OSError("interrupted encrypted stream")]
+            with self.assertRaisesRegex(OSError, "interrupted"):
+                storage_integrity.write_snapshot(archive, source)
+            self.assertEqual(list(archive.parent.iterdir()), [])
+            checksum = Path(str(archive) + ".sha256")
+            checksum.write_bytes(b"preserve existing checksum")
+            with self.assertRaises(FileExistsError):
+                storage_integrity.write_snapshot(archive, io.BytesIO(PAYLOAD))
+            self.assertFalse(archive.exists())
+            self.assertEqual(checksum.read_bytes(), b"preserve existing checksum")
+            archive.write_bytes(b"preserve existing archive")
+            with self.assertRaises(FileExistsError):
+                storage_integrity.write_snapshot(archive, io.BytesIO(PAYLOAD))
+            self.assertEqual(archive.read_bytes(), b"preserve existing archive")
+
+    def test_streamed_snapshot_still_requires_an_age_header(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / NAME
+            storage_integrity.write_snapshot(archive, io.BytesIO(b"not age encrypted"))
+            with self.assertRaisesRegex(ValueError, "age 文件头"):
+                storage_integrity.verify_snapshot(archive)
+
+
+@unittest.skipUnless(os.name == "posix" and os.geteuid() == 0, "requires root-owned digest cache")
+class DigestCacheTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.directory = Path(self.temporary.name)
+        self.directory.chmod(0o700)
+        self.cache = self.directory / "digests"
+        self.cache.mkdir(mode=0o700)
+        self.archive = self.directory / NAME
+        self.environment = patch.dict(os.environ, VBM_DIGEST_CACHE_DIR=str(self.cache))
+        self.environment.start()
+
+    def tearDown(self):
+        self.environment.stop()
+        self.temporary.cleanup()
+
+    def write_snapshot(self):
+        storage_integrity.write_snapshot(self.archive, io.BytesIO(PAYLOAD))
+
+    def test_stream_write_requires_one_complete_read_before_reuse(self):
+        self.write_snapshot()
+        self.assertEqual(list(self.cache.iterdir()), [])
+        for path in (self.archive, Path(str(self.archive) + ".sha256")):
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        with patch.object(storage_integrity, "stream_digest", wraps=storage_integrity.stream_digest) as digest:
+            with redirect_stdout(io.StringIO()):
+                storage_integrity.verify_snapshot(self.archive)
+                storage_integrity.verify_snapshot(self.archive)
+            self.assertEqual(storage_integrity.file_digest(self.archive), hashlib.sha256(PAYLOAD).hexdigest())
+            self.assertEqual(digest.call_count, 1)
+
+    def test_same_size_change_with_restored_mtime_invalidates_digest(self):
+        self.write_snapshot()
+        storage_integrity.verify_local(self.archive)
+        original = self.archive.stat()
+        self.archive.write_bytes(PAYLOAD[:-1] + b"x")
+        os.utime(self.archive, ns=(original.st_atime_ns, original.st_mtime_ns))
+        with patch.object(storage_integrity, "stream_digest", wraps=storage_integrity.stream_digest) as digest:
+            with self.assertRaisesRegex(ValueError, "SHA256 不匹配"):
+                storage_integrity.verify_local(self.archive)
+            self.assertEqual(digest.call_count, 1)
+
+    def test_inode_replacement_and_malformed_records_require_full_read(self):
+        self.write_snapshot()
+        storage_integrity.verify_local(self.archive)
+        for record in self.cache.glob("*.json"):
+            record.write_bytes(b"invalid JSON")
+        with patch.object(storage_integrity, "stream_digest", wraps=storage_integrity.stream_digest) as digest:
+            storage_integrity.verify_local(self.archive)
+            self.assertEqual(digest.call_count, 1)
+        replacement = self.directory / "replacement"
+        replacement.write_bytes(PAYLOAD[:-1] + b"x")
+        replacement.chmod(0o600)
+        os.replace(replacement, self.archive)
+        with self.assertRaisesRegex(ValueError, "SHA256 不匹配"):
+            storage_integrity.verify_local(self.archive)
+
+    def test_unprotected_sources_or_cache_fall_back_to_reading(self):
+        self.write_snapshot()
+        for unsafe in (self.cache, self.archive, self.directory):
+            with self.subTest(path=unsafe.name):
+                original_mode = stat.S_IMODE(unsafe.stat().st_mode)
+                unsafe.chmod(0o777)
+                try:
+                    with patch.object(storage_integrity, "stream_digest", wraps=storage_integrity.stream_digest) as digest:
+                        storage_integrity.verify_local(self.archive)
+                        storage_integrity.verify_local(self.archive)
+                        self.assertEqual(digest.call_count, 2)
+                finally:
+                    unsafe.chmod(original_mode)
+
+    def test_symlinked_cache_lock_is_never_followed(self):
+        self.write_snapshot()
+        target = self.directory / "preserve"
+        target.write_bytes(b"existing file")
+        (self.cache / ".lock").symlink_to(target)
+        with patch.object(storage_integrity, "stream_digest", wraps=storage_integrity.stream_digest) as digest:
+            storage_integrity.verify_local(self.archive)
+            storage_integrity.verify_local(self.archive)
+            self.assertEqual(digest.call_count, 2)
+        self.assertEqual(target.read_bytes(), b"existing file")
+
+    def test_unsafe_or_nonregular_records_are_ignored(self):
+        self.write_snapshot()
+        storage_integrity.verify_local(self.archive)
+        record = next(self.cache.glob("*.json"))
+        original = record.read_bytes()
+        target = self.directory / "record-target"
+        target.write_bytes(original)
+        target.chmod(0o600)
+        for kind in ("writable", "symlink", "hardlink", "fifo"):
+            with self.subTest(kind=kind):
+                record.unlink(missing_ok=True)
+                if kind == "writable":
+                    record.write_bytes(original)
+                    record.chmod(0o666)
+                elif kind == "symlink":
+                    record.symlink_to(target)
+                elif kind == "hardlink":
+                    os.link(target, record)
+                else:
+                    os.mkfifo(record, 0o600)
+                with patch.object(storage_integrity, "stream_digest", wraps=storage_integrity.stream_digest) as digest:
+                    storage_integrity.verify_local(self.archive)
+                    self.assertEqual(digest.call_count, 1)
+                self.assertEqual(target.read_bytes(), original)
+
+    def test_concurrent_verifiers_share_one_complete_read(self):
+        self.write_snapshot()
+        first_read = threading.Event()
+        second_read = threading.Event()
+        second_started = threading.Event()
+        release = threading.Event()
+        original_digest = storage_integrity.stream_digest
+        def held_digest(source):
+            if first_read.is_set():
+                second_read.set()
+            first_read.set()
+            if not release.wait(timeout=10):
+                raise RuntimeError("concurrent verifier was not released")
+            return original_digest(source)
+        def second_verify():
+            second_started.set()
+            return storage_integrity.verify_local(self.archive)
+        with patch.object(storage_integrity, "stream_digest", side_effect=held_digest) as digest:
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                first = workers.submit(storage_integrity.verify_local, self.archive)
+                try:
+                    self.assertTrue(first_read.wait(timeout=10))
+                    second = workers.submit(second_verify)
+                    self.assertTrue(second_started.wait(timeout=10))
+                    self.assertFalse(second_read.wait(timeout=0.2))
+                finally:
+                    release.set()
+                results = [first.result(timeout=10), second.result(timeout=10)]
+            self.assertEqual(results, [hashlib.sha256(PAYLOAD).hexdigest()] * 2)
+            self.assertEqual(digest.call_count, 1)
+
+    def test_separate_process_reuses_the_verified_digest(self):
+        self.write_snapshot()
+        storage_integrity.verify_local(self.archive)
+        operation = (
+            "import runpy, sys; from pathlib import Path; "
+            'runpy.run_path(sys.argv[1])["load_main"](); '
+            'integrity = sys.modules["vw_storage_integrity"]; '
+            'integrity.stream_digest = lambda _: sys.exit("unexpected complete reread"); '
+            "print(integrity.verify_local(Path(sys.argv[2])))"
+        )
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", operation, str(ROOT / "scripts/vw-storage.py"), str(self.archive)],
+            cwd=ROOT, capture_output=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), hashlib.sha256(PAYLOAD).hexdigest().encode())
+
+    def test_change_during_hashing_is_rejected(self):
+        self.write_snapshot()
+        original_digest = storage_integrity.stream_digest
+        def changed_digest(source):
+            value = original_digest(source)
+            self.archive.write_bytes(PAYLOAD + b"changed during verification")
+            return value
+        with patch.object(storage_integrity, "stream_digest", side_effect=changed_digest):
+            with self.assertRaisesRegex(ValueError, "校验期间发生变化"):
+                storage_integrity.verify_local(self.archive)
+        self.assertEqual(list(self.cache.glob("*.json")), [])
 
 
 class DAVHandler(http.server.BaseHTTPRequestHandler):
