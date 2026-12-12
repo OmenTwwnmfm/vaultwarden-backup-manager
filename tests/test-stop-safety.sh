@@ -18,6 +18,27 @@ case "${1:-}" in
     [[ "${VW_TEST_PS_FAIL:-0}" == 0 ]]
     ;;
   inspect)
+    if [[ "${2:-}" == --type ]]; then
+      if [[ "${VW_TEST_INSPECT_MODE:-}" == disappear && $# -gt 5 ]]; then exit 1; fi
+      if [[ "${VW_TEST_INSPECT_MODE:-}" == disappear && "${5:-}" == id2 ]]; then exit 1; fi
+      if [[ "${VW_TEST_INSPECT_MODE:-}" == malformed ]]; then printf '[{'; exit 0; fi
+      python3 - "${@:5}" <<'PY'
+import json
+import os
+from pathlib import Path
+import sys
+
+print(json.dumps([{
+    "Id": "wrong" if os.environ.get("VW_TEST_INSPECT_MODE") == "identity" else identifier,
+    "Name": "/container" + identifier.removeprefix("id"),
+    "Config": {"Image": "vaultwarden/server:test"},
+    "State": {"Status": Path(os.environ["VW_TEST_STATE"]).read_text().strip(),
+              "Health": {"Status": "healthy"}},
+    "Mounts": json.loads(os.environ["VW_TEST_MOUNTS"]),
+} for identifier in sys.argv[1:]]))
+PY
+      exit
+    fi
     if [[ "${2:-}" == -f ]]; then
       format="$3"; container="$4"
     else
@@ -93,5 +114,19 @@ if vw_ensure_target_stopped container1 "$TMP/data" 1; then
   echo "FAIL: ambiguous shared data mount was accepted" >&2
   exit 1
 fi
+
+VW_TEST_INSPECT_MODE=disappear vw_find_container_by_data_dir "$TMP/data"
+[[ "$VW_DETECTED_CONTAINER" == container1 ]]
+for mode in malformed identity; do
+  if VW_TEST_INSPECT_MODE="$mode" vw_container_snapshot id1; then
+    echo "FAIL: invalid inspect snapshot was accepted: $mode" >&2
+    exit 1
+  fi
+  ((${#VW_CONTAINER_FIELDS[@]} == 0))
+done
+printf 'running\n' > "$VW_TEST_STATE"
+printf '1\n' > "$VW_TEST_COUNT"
+vw_find_target container1 "$TMP/data" true
+[[ "$VW_DETECTED_STATUS" == running ]]
 
 echo "PASS: stop guard handles restarting/paused states and rejects unknown, ambiguous, or nested mounts"

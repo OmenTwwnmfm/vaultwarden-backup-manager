@@ -175,21 +175,70 @@ with open("/proc/self/mountinfo", "rb") as mounts:
 PY
 }
 
+vw_container_snapshot() {
+  local document id
+  local -a fields=() collected=()
+  VW_CONTAINER_FIELDS=()
+  if ! document=$(vw_docker inspect --type container -- "$@" 2>/dev/null); then
+    # A container may disappear between ps and inspect. Retain the readable
+    # containers, as the individual queries did, without accepting partial JSON.
+    if (($# > 1)); then
+      for id in "$@"; do
+        if vw_container_snapshot "$id"; then collected+=("${VW_CONTAINER_FIELDS[@]}"); fi
+      done
+      VW_CONTAINER_FIELDS=("${collected[@]}")
+      return 0
+    fi
+    return 1
+  fi
+  mapfile -d '' -t fields < <(python3 -c '
+import json
+import sys
+
+try:
+    records = json.load(sys.stdin)
+    requested = sys.argv[1:]
+    if not isinstance(records, list) or len(records) != len(requested):
+        raise ValueError("invalid inspect array")
+    output = []
+    for record, identifier in zip(records, requested):
+        if not record["Id"].startswith(identifier):
+            raise ValueError("unexpected container identity")
+        state = record["State"]
+        health = state.get("Health")
+        sources = [mount["Source"] for mount in record.get("Mounts", [])
+                   if mount.get("Destination") == "/data" and mount.get("Source", "").strip()]
+        fields = [record["Name"].removeprefix("/"), record["Config"]["Image"],
+                  state["Status"], "\n".join(sources),
+                  health["Status"] if health else "no-healthcheck"]
+        if any(not isinstance(field, str) or "\0" in field for field in fields):
+            raise ValueError("invalid inspect field")
+        output.extend(field.encode("utf-8") + b"\0" for field in fields)
+    sys.stdout.buffer.write(b"".join(output) + b"__PARSE_OK__\0")
+except (KeyError, TypeError, AttributeError, ValueError, UnicodeError):
+    sys.exit(1)
+' "$@" <<< "$document")
+  ((${#fields[@]} > 0)) && [[ "${fields[-1]}" == __PARSE_OK__ ]] || return 1
+  unset 'fields[-1]'
+  VW_CONTAINER_FIELDS=("${fields[@]}")
+}
+
 # Exports: VW_DETECTED_CONTAINER, VW_DETECTED_IMAGE, VW_DETECTED_STATUS,
 # VW_DETECTED_DATA_DIR, VW_DETECTED_HEALTH.
 vw_find_target() {
   local preferred_container="${1:-}" preferred_data_dir="${2:-}" require_running="${3:-true}"
-  local id name image status source canonical lower health container_ids
+  local name image status source canonical lower health container_ids offset
   local -a ids=() names=() images=() statuses=() sources=() healths=() path_matches=()
   command -v docker >/dev/null 2>&1 || { vw_error '找不到 docker 命令。'; return 1; }
   container_ids=$(vw_docker ps -aq) || { vw_error '读取 Docker 容器列表失败，拒绝使用不完整的检测结果。'; return 1; }
   [[ -n "$container_ids" ]] || { vw_error 'Docker 中没有任何容器。'; return 1; }
   mapfile -t ids <<< "$container_ids"
   ((${#ids[@]} > 0)) || { vw_error 'Docker 中没有任何容器。'; return 1; }
-  for id in "${ids[@]}"; do
-    name=$(vw_docker inspect -f '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##') || continue
-    image=$(vw_docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null) || continue
-    status=$(vw_docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null) || continue
+  vw_container_snapshot "${ids[@]}" || { vw_error '读取 Docker 容器信息失败。'; return 1; }
+  for ((offset=0; offset<${#VW_CONTAINER_FIELDS[@]}; offset+=5)); do
+    name=${VW_CONTAINER_FIELDS[$offset]}
+    image=${VW_CONTAINER_FIELDS[$((offset+1))]}
+    status=${VW_CONTAINER_FIELDS[$((offset+2))]}
     lower="${name,,} ${image,,}"
     if [[ -n "${CONTAINER_MATCH:-}" ]]; then
       [[ "$lower" == *"${CONTAINER_MATCH,,}"* ]] || continue
@@ -197,12 +246,12 @@ vw_find_target() {
       [[ "$lower" == *vaultwarden* || "$lower" == *bitwarden* ]] || continue
     fi
     [[ "$require_running" != true || "$status" == running ]] || continue
-    source=$(vw_docker inspect "$id" --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{"\n"}}{{end}}{{end}}' 2>/dev/null | sed '/^[[:space:]]*$/d') || continue
+    source=${VW_CONTAINER_FIELDS[$((offset+3))]}
     [[ -n "$source" && "$source" != *$'\n'* ]] || continue
     [[ -d "$source" && -s "$source/db.sqlite3" ]] || continue
     canonical=$(readlink -f -- "$source" 2>/dev/null) || continue
     case "$canonical" in /|/var|/var/lib|/var/lib/docker|/opt|/root|/home|/etc|/usr) continue ;; esac
-    health=$(vw_docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$id" 2>/dev/null || echo unknown)
+    health=${VW_CONTAINER_FIELDS[$((offset+4))]}
     names+=("$name"); images+=("$image"); statuses+=("$status"); sources+=("$canonical"); healths+=("$health")
   done
   ((${#names[@]} > 0)) || { vw_error '未发现正在运行且挂载 /data、包含非空 db.sqlite3 的 Vaultwarden 容器。'; return 1; }
@@ -344,22 +393,23 @@ vw_notify_url_allowed() {
 }
 
 vw_find_container_by_data_dir() {
-  local expected_data_dir="$1" expected_canonical id name source canonical status image health container_ids
+  local expected_data_dir="$1" expected_canonical name source canonical status image health container_ids offset
   local -a ids=() matched_names=() matched_images=() matched_statuses=() matched_healths=()
   [[ -d "$expected_data_dir" ]] || { vw_error "Vaultwarden 数据目录不存在：$expected_data_dir"; return 1; }
   expected_canonical=$(readlink -f -- "$expected_data_dir") || return 1
   container_ids=$(vw_docker ps -aq) || { vw_error '读取 Docker 容器列表失败，拒绝使用不完整的检测结果。'; return 1; }
   [[ -n "$container_ids" ]] || { vw_error 'Docker 中没有任何容器。'; return 1; }
   mapfile -t ids <<< "$container_ids"
-  for id in "${ids[@]}"; do
-    name=$(vw_docker inspect -f '{{.Name}}' "$id" 2>/dev/null | sed 's#^/##') || continue
-    source=$(vw_docker inspect "$id" --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Source}}{{"\n"}}{{end}}{{end}}' 2>/dev/null | sed '/^[[:space:]]*$/d') || continue
+  vw_container_snapshot "${ids[@]}" || { vw_error '读取 Docker 容器信息失败。'; return 1; }
+  for ((offset=0; offset<${#VW_CONTAINER_FIELDS[@]}; offset+=5)); do
+    name=${VW_CONTAINER_FIELDS[$offset]}
+    source=${VW_CONTAINER_FIELDS[$((offset+3))]}
     [[ -n "$source" && "$source" != *$'\n'* ]] || continue
     canonical=$(readlink -f -- "$source" 2>/dev/null) || continue
     [[ "$canonical" == "$expected_canonical" ]] || continue
-    image=$(vw_docker inspect -f '{{.Config.Image}}' "$id" 2>/dev/null) || continue
-    status=$(vw_docker inspect -f '{{.State.Status}}' "$id" 2>/dev/null) || continue
-    health=$(vw_docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no-healthcheck{{end}}' "$id" 2>/dev/null || echo unknown)
+    image=${VW_CONTAINER_FIELDS[$((offset+1))]}
+    status=${VW_CONTAINER_FIELDS[$((offset+2))]}
+    health=${VW_CONTAINER_FIELDS[$((offset+4))]}
     matched_names+=("$name"); matched_images+=("$image"); matched_statuses+=("$status"); matched_healths+=("$health")
   done
   if ((${#matched_names[@]} != 1)); then
