@@ -706,14 +706,39 @@ finally:
 
 prune_github_retention() (
   local retention_repo="$TMP_ROOT/retention-repo"
+  local retention_head existing_url
   local -a deleted=()
-  git clone --quiet --depth 1 --single-branch --branch "$GITHUB_BRANCH" "$GITHUB_REPO" "$retention_repo" || return 1
+  retention_cleanup() {
+    [[ -f "$retention_repo/.git" ]] || return 0
+    git -C "$REPO_DIR" worktree remove --force "$retention_repo" || {
+      echo "Could not unregister the temporary GitHub retention worktree: $retention_repo" >&2
+      return 1
+    }
+  }
+  trap 'retention_cleanup || exit 1' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  export GIT_NO_REPLACE_OBJECTS=1
+  existing_url=$(git -C "$REPO_DIR" remote get-url origin) || return 1
+  [[ "$existing_url" == "$GITHUB_REPO" ]] || return 1
+  git check-ref-format "refs/heads/$GITHUB_BRANCH" || return 1
+  [[ -z "$(git -C "$REPO_DIR" for-each-ref --format='%(refname)' refs/replace/)" ]] || return 1
+  local graft_file
+  graft_file=$(git -C "$REPO_DIR" rev-parse --git-path info/grafts) || return 1
+  [[ ! -s "$graft_file" ]] || return 1
+  git -C "$REPO_DIR" fetch --quiet origin "+refs/heads/$GITHUB_BRANCH:refs/remotes/origin/$GITHUB_BRANCH" || return 1
+  retention_head=$(git -C "$REPO_DIR" rev-parse --verify "refs/remotes/origin/$GITHUB_BRANCH^{commit}") || return 1
+  [[ "$retention_head" =~ ^([[:xdigit:]]{40}|[[:xdigit:]]{64})$ ]] || return 1
+  git -C "$REPO_DIR" cat-file -e "$retention_head^{commit}" || return 1
+  git -C "$REPO_DIR" worktree add --quiet --detach "$retention_repo" "$retention_head" || return 1
+
   python3 "$STORAGE_TOOL" prune-github "$retention_repo" "$RETENTION_DAYS" "$BACKUP_DIR" --pending "$STATE_DIR/pending" > "$TMP_ROOT/retention-paths" || return 1
   mapfile -d '' -t deleted < "$TMP_ROOT/retention-paths"
   ((${#deleted[@]})) || return 0
   git -C "$retention_repo" add -u -- "${deleted[@]}" || return 1
   git -C "$retention_repo" -c user.name='Vaultwarden Backup' -c user.email='vaultwarden-backup@localhost' commit -qm 'Expire verified backup groups' || return 1
-  git -C "$retention_repo" push origin "$GITHUB_BRANCH"
+  git -C "$retention_repo" push origin "HEAD:refs/heads/$GITHUB_BRANCH"
 )
 
 mkdir -p "$STATE_DIR/pending/github" "$STATE_DIR/pending/webdav"

@@ -9,7 +9,7 @@ source "$ROOT/scripts/manager-ui.sh"
 vw_perf_user_wait_begin() { return 0; }
 vw_perf_user_wait_end() { return 0; }
 
-sed -n '/^show_backup_locations() {/,/^}/p; /^choose_backup_name() {/,/^}/p; /^print_history_actions() {/,/^}/p; /^read_history_action() {/,/^}/p; /^read_history_index() {/,/^}/p; /^confirm_history_action() {/,/^}/p; /^print_history_entry() {/,/^}/p; /^manage_backup_history() {/,/^}/p; /^manage_local_backups() (/,/^)/p; /^manage_history() (/,/^)/p; /^main_menu_entries() {/,/^}/p; /^run_menu_entry() {/,/^}/p; /^render_main_menu() {/,/^}/p; /^main_menu() {/,/^}/p' "$ROOT/scripts/vw-manager.sh" "$ROOT"/scripts/manager-*.sh > "$TMP/functions.sh"
+sed -n '/^show_backup_locations() {/,/^}/p; /^choose_backup_name() {/,/^}/p; /^print_history_actions() {/,/^}/p; /^read_history_action() {/,/^}/p; /^read_history_index() {/,/^}/p; /^confirm_history_action() {/,/^}/p; /^print_history_entry() {/,/^}/p; /^manage_backup_history() {/,/^}/p; /^manage_local_backups() (/,/^)/p; /^manage_history() (/,/^)/p; /^clone_for_restore() {/,/^}/p; /^main_menu_entries() {/,/^}/p; /^run_menu_entry() {/,/^}/p; /^render_main_menu() {/,/^}/p; /^main_menu() {/,/^}/p' "$ROOT/scripts/vw-manager.sh" "$ROOT"/scripts/manager-*.sh > "$TMP/functions.sh"
 source "$TMP/functions.sh"
 
 STORAGE_TOOL=mock-storage-tool
@@ -186,7 +186,14 @@ make_ssh_command() { return 0; }
 mktemp() { command mktemp -d "$TMP/github.XXXXXX"; }
 git() {
   case "$1" in
-    clone) mkdir -p "$6"; touch "$6/$first_archive" ;;
+    clone)
+      printf '%s\n' "$@" > "$TMP/clone-args"
+      [[ "$2" == --quiet && "$3" == --depth && "$4" == 1 && "$5" == --single-branch ]] || return 1
+      local -a clone_arguments=("$@")
+      local dest="${clone_arguments[-1]}"
+      mkdir -p "$dest"
+      touch "$dest/$first_archive"
+      ;;
     -C)
       case "$3" in
         config|add|commit) return 0 ;;
@@ -196,6 +203,9 @@ git() {
       ;;
   esac
 }
+clone_for_restore mock-repo main "$TMP/restore-clone" mock-key
+printf '%s\n' clone --quiet --depth 1 --single-branch --branch main mock-repo "$TMP/restore-clone" > "$TMP/expected-clone-args"
+cmp -s "$TMP/expected-clone-args" "$TMP/clone-args"
 push_status=1
 if manage_backup_history <<< $'1\n3\n1\nyes' > "$TMP/output" 2>&1; then
   echo 'FAIL: GitHub push failure was treated as success' >&2

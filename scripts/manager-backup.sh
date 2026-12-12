@@ -266,7 +266,7 @@ manage_history() (
   repo_tmp="$temp/repo"
   make_ssh_command "$GITHUB_SSH_KEY"
   echo "正在读取 GitHub 当前分支的备份文件..."
-  git clone --quiet --branch "$GITHUB_BRANCH" "$GITHUB_REPO" "$repo_tmp" || { err "克隆备份仓库失败。"; return 1; }
+  git clone --quiet --depth 1 --single-branch --branch "$GITHUB_BRANCH" "$GITHUB_REPO" "$repo_tmp" || { err "克隆备份仓库失败。"; return 1; }
   git -C "$repo_tmp" config user.name "Vaultwarden Backup Manager"
   git -C "$repo_tmp" config user.email "vaultwarden-backup@localhost"
   python3 "$STORAGE_TOOL" local-list "$repo_tmp" > "$temp/inventory.tsv" || return 1

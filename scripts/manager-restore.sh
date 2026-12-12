@@ -7,7 +7,7 @@ clone_for_restore() {
   local url="$1" branch="$2" dest="$3" key="$4"
   make_ssh_command "$key"
   if [[ -e "$dest" ]]; then rm -rf -- "$dest"; fi
-  git clone --quiet --branch "$branch" "$url" "$dest"
+  git clone --quiet --depth 1 --single-branch --branch "$branch" "$url" "$dest"
 }
 
 choose_backup_name() {
