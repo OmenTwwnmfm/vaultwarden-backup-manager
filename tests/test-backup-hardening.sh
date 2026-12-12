@@ -26,6 +26,10 @@ rm() {
   command rm "$@"
 }
 vw_require_secure_config() { return 0; }
+command() {
+  if [[ "${VW_TEST_NO_PIGZ:-0}" == 1 && "$*" == '-v pigz' ]]; then return 1; fi
+  builtin command "$@"
+}
 vw_save_config() { return 0; }
 vw_update_config_values() { return 0; }
 vw_find_target() {
@@ -80,6 +84,15 @@ if (( count < ${VW_TEST_TAR_FAILS:-0} )); then
 fi
 exit "$rc"
 TAR
+cat > "$TMP/bin/pigz" <<'PIGZ'
+#!/usr/bin/env bash
+printf 'pigz\n' >> "$VW_TEST_ROOT/compressor-calls"
+[[ "${VW_TEST_BLOCK:-}" != pigz ]] || sleep 10
+[[ "${VW_TEST_PIGZ_FAIL:-0}" == 0 ]] || exit 2
+[[ "$1" == -p && "$2" =~ ^[1-8]$ ]] || exit 2
+shift 2
+exec gzip "$@"
+PIGZ
 cat > "$TMP/bin/sqlite3" <<'SQLITE'
 #!/usr/bin/env bash
 [[ "${VW_TEST_BLOCK:-}" != sqlite ]] || sleep 10
@@ -171,6 +184,23 @@ grep -Fq 'SNAPSHOT_MODE=stop' "$TMP/online-fail/state/last-result.env" || fail "
 [[ -z "$(find "$TMP/online-fail/backups" -name 'vw-*.tar.gz.age' -print)" ]] || fail "incomplete online archive was kept"
 rm -f "$TMP/tar-count"
 
+write_config gzip-fallback 'SNAPSHOT_MODE=stop'
+LOG="$TMP/gzip-fallback/log"
+: > "$TMP/compressor-calls"
+VW_TEST_NO_PIGZ=1 run_worker gzip-fallback webdav gzip-fallback || fail 'gzip fallback failed'
+[[ ! -s "$TMP/compressor-calls" ]] || fail 'gzip fallback invoked pigz'
+
+for mode in stop online; do
+  write_config "pigz-fail-$mode" "SNAPSHOT_MODE=$mode"
+  LOG="$TMP/pigz-fail-$mode/log"
+  if VW_TEST_PIGZ_FAIL=1 run_worker "pigz-fail-$mode" webdav "pigz-fail-$mode"; then fail 'compressor failure was accepted'; fi
+  if grep -Fq 'retrying once' "$LOG"; then fail 'compressor failure was retried as a file change'; fi
+  [[ -z "$(find "$TMP/pigz-fail-$mode/backups" -type f -print)" ]] || fail 'compressor failure retained output'
+  if [[ "$mode" == stop ]]; then
+    grep -Fxq 'SERVICE_RESTORED=true' "$TMP/pigz-fail-$mode/state/last-result.env" || fail 'compressor failure did not restore service'
+  fi
+done
+
 write_config age-fail 'SNAPSHOT_MODE=online'
 LOG="$TMP/age-fail/log"
 if VW_TEST_AGE_FAIL=2 run_worker age-fail webdav age-fail; then fail 'age failure was accepted'; fi
@@ -241,7 +271,7 @@ for failure in RESULT CLEANUP; do
   compgen -G "$TMP/$name/backups/vw-*/vw-*.tar.gz.age" >/dev/null || fail "$failure failure removed verified ciphertext"
 done
 
-for blocked in sqlite tar writer start; do
+for blocked in sqlite tar pigz writer start; do
   write_config "timeout-$blocked" 'DOCKER_TIMEOUT_SECONDS=1' 'SQLITE_TIMEOUT_SECONDS=1' 'SNAPSHOT_TIMEOUT_SECONDS=1'
   LOG="$TMP/timeout-$blocked/log"
   if VW_TEST_BLOCK="$blocked" run_worker "timeout-$blocked" webdav "timeout-$blocked"; then fail "$blocked timeout was accepted"; fi

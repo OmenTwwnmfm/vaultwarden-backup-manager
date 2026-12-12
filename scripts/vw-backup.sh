@@ -816,12 +816,19 @@ except (OSError, ValueError) as error:
     sys.exit(1)
 ' "$STORAGE_TOOL" "$1" "$OUTPUT"
 }
+snapshot_compression=(-z)
+if command -v pigz >/dev/null 2>&1; then
+  compression_threads=$(nproc 2>/dev/null || printf '1')
+  [[ "$compression_threads" =~ ^[1-9][0-9]*$ ]] || compression_threads=1
+  (( compression_threads <= 8 )) || compression_threads=8
+  snapshot_compression=(--use-compress-program="pigz -p $compression_threads")
+fi
 create_encrypted_snapshot() {
   local -a pipe_status=(0 0 0) tar_args=(--numeric-owner)
   if [[ "$SNAPSHOT_MODE" == online ]]; then
     tar_args+=(--exclude='./db.sqlite3' --exclude='./db.sqlite3-*')
   fi
-  tar_args+=(-czpf - -C "$DATA_DIR" .)
+  tar_args+=("${snapshot_compression[@]}" -cpf - -C "$DATA_DIR" .)
   [[ "$SNAPSHOT_MODE" != online ]] || tar_args+=(-C "$SNAPSHOT_SOURCE" db.sqlite3)
   vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" tar "${tar_args[@]}" |
     vw_timeout "$SNAPSHOT_TIMEOUT_SECONDS" age -r "$AGE_RECIPIENT" -o - |
