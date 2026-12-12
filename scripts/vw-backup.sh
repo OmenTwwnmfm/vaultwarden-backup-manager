@@ -326,7 +326,7 @@ check_backup_ages() {
   else
     clear_alert drill-overdue
   fi
-  pending_mtimes=$(find "$STATE_DIR/pending" -type f -name 'vw-*.tar.gz.age' -printf '%T@\n' 2>/dev/null || true)
+  pending_mtimes=$(vw_timeout 300 find "$STATE_DIR/pending" -type f -name 'vw-*.tar.gz.age' -printf '%T@\n' 2>/dev/null || true)
   oldest=$now
   for timestamp in $pending_mtimes; do
     timestamp=${timestamp%.*}
@@ -462,7 +462,7 @@ echo "Health: $VW_DETECTED_HEALTH"
 if [[ "$VW_DETECTED_HEALTH" == "unhealthy" ]]; then FAILURE_REASON="Vaultwarden container health is unhealthy before backup"; echo "ERROR: $FAILURE_REASON"; exit 1; fi
 echo "Complete /data host path: $DATA_DIR"
 [[ -s "$DATA_DIR/db.sqlite3" ]] || { FAILURE_REASON="db.sqlite3 missing or empty"; echo "ERROR: $FAILURE_REASON"; exit 1; }
-UNSUPPORTED_ENTRY=$(find "$DATA_DIR" -mindepth 1 \( -type l -o -type b -o -type c -o -type p -o \( -type f -links +1 \) -o -perm /6000 \) -print -quit)
+UNSUPPORTED_ENTRY=$(vw_timeout 300 find "$DATA_DIR" -mindepth 1 \( -type l -o -type b -o -type c -o -type p -o \( -type f -links +1 \) -o -perm /6000 \) -print -quit)
 if [[ -n "$UNSUPPORTED_ENTRY" ]]; then
   FAILURE_REASON="/data contains a link or special permission/file type that secure restore does not accept: $UNSUPPORTED_ENTRY"
   echo "ERROR: $FAILURE_REASON"
@@ -480,7 +480,7 @@ if [[ "$UPLOAD_TARGET" == github || "$SECONDARY_TARGET" == github || -d "$STATE_
   fi
 fi
 MIN_FREE_BYTES=$((MIN_FREE_MB * 1024 * 1024))
-SOURCE_BYTES=$(du -sb "$DATA_DIR" | awk '{print $1}')
+SOURCE_BYTES=$(vw_timeout 300 du -sb "$DATA_DIR" | awk '{print $1}')
 DB_BYTES=$(stat -c '%s' "$DATA_DIR/db.sqlite3")
 echo "Source /data size: $(vw_format_bytes "$SOURCE_BYTES")"
 echo "SQLite db.sqlite3: $(vw_format_bytes "$DB_BYTES")"
@@ -499,11 +499,11 @@ echo "Available backup disk: $(vw_format_bytes "$AVAILABLE_BYTES")"
 upload_snapshot() (
   local target="$1" archive="$2" name manifest member remote_head local_head attempt existing_url fetch_log index_rc=0
   git_with_backup_identity() {
-    git -C "$REPO_DIR" -c user.name='Vaultwarden Backup' -c user.email='vaultwarden-backup@localhost' "$@"
+    vw_timeout 300 git -C "$REPO_DIR" -c user.name='Vaultwarden Backup' -c user.email='vaultwarden-backup@localhost' "$@"
   }
   sync_branch() {
     if ! git_with_backup_identity -c rebase.updateRefs=false rebase --no-autostash "origin/$GITHUB_BRANCH"; then
-      git -C "$REPO_DIR" rebase --abort >/dev/null 2>&1 || true
+      vw_timeout 300 git -C "$REPO_DIR" rebase --abort >/dev/null 2>&1 || true
       echo "GitHub sync could not rebase onto the latest remote branch; local ciphertext retained." >&2
       return 1
     fi
@@ -513,7 +513,7 @@ upload_snapshot() (
   python3 "$STORAGE_TOOL" verify-signature "$manifest" || return 1
   if [[ "$target" == webdav ]]; then
     # Normalize: exit code 3 is reserved for "never retry" below.
-    python3 "$STORAGE_TOOL" upload "$archive" || return 1
+    vw_timeout 1800 python3 "$STORAGE_TOOL" upload "$archive" || return 1
     return 0
   fi
   [[ -d "$REPO_DIR/.git" && -n "${GITHUB_REPO:-}" && -n "${GITHUB_BRANCH:-}" && -f "${GITHUB_SSH_KEY:-}" ]] || { echo "GitHub target configuration is incomplete."; return 1; }
@@ -523,27 +523,27 @@ upload_snapshot() (
   vw_require_free_space "$REPO_DIR" "$MIN_FREE_BYTES" "Git 仓库目录" || return 1
   existing_url=$(git -C "$REPO_DIR" remote get-url origin) || return 1
   [[ "$existing_url" == "$GITHUB_REPO" ]] || { echo "GitHub worktree origin does not match the backup configuration."; return 1; }
-  git -C "$REPO_DIR" diff --cached --quiet || { echo "GitHub worktree index is not clean or cannot be read; staged changes were left untouched." >&2; return 1; }
+  vw_timeout 300 git -C "$REPO_DIR" diff --cached --quiet || { echo "GitHub worktree index is not clean or cannot be read; staged changes were left untouched." >&2; return 1; }
   printf -v GIT_SSH_COMMAND 'ssh -i %q -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts' "$GITHUB_SSH_KEY"
   export GIT_SSH_COMMAND
   export GIT_TERMINAL_PROMPT=0
   fetch_log=$(mktemp "$TMP_ROOT/github-fetch.XXXXXX") || return 1
-  if git -C "$REPO_DIR" fetch origin "+refs/heads/$GITHUB_BRANCH:refs/remotes/origin/$GITHUB_BRANCH" 2>"$fetch_log"; then
+  if vw_timeout 300 git -C "$REPO_DIR" fetch origin "+refs/heads/$GITHUB_BRANCH:refs/remotes/origin/$GITHUB_BRANCH" 2>"$fetch_log"; then
     cat -- "$fetch_log" >&2
     remote_head=$(git -C "$REPO_DIR" rev-parse --verify "refs/remotes/origin/$GITHUB_BRANCH") || return 1
   else
-    remote_head=$(git -C "$REPO_DIR" ls-remote --heads origin "refs/heads/$GITHUB_BRANCH") || { cat -- "$fetch_log" >&2; return 1; }
+    remote_head=$(vw_timeout 300 git -C "$REPO_DIR" ls-remote --heads origin "refs/heads/$GITHUB_BRANCH") || { cat -- "$fetch_log" >&2; return 1; }
     if [[ -n "$remote_head" ]]; then cat -- "$fetch_log" >&2; return 1; fi
   fi
   rm -- "$fetch_log" || return 1
   if [[ -n "$remote_head" ]]; then
     if ! git -C "$REPO_DIR" show-ref --verify --quiet "refs/heads/$GITHUB_BRANCH"; then
-      git -C "$REPO_DIR" switch -c "$GITHUB_BRANCH" --track "origin/$GITHUB_BRANCH" || return 1
+      vw_timeout 300 git -C "$REPO_DIR" switch -c "$GITHUB_BRANCH" --track "origin/$GITHUB_BRANCH" || return 1
     fi
   fi
   [[ "$(git -C "$REPO_DIR" branch --show-current)" == "$GITHUB_BRANCH" ]] || git -C "$REPO_DIR" switch "$GITHUB_BRANCH" || return 1
   if [[ -n "$remote_head" ]]; then sync_branch || return 1; fi
-  git -C "$REPO_DIR" diff --cached --quiet || return 1
+  vw_timeout 300 git -C "$REPO_DIR" diff --cached --quiet || return 1
   local -a members=()
   local group_dir="$REPO_DIR/${name%.tar.gz.age}"
   local destination_dir="$group_dir" destination_prefix="${name%.tar.gz.age}/" legacy_exists=false grouped_exists=false
@@ -565,30 +565,30 @@ upload_snapshot() (
     if [[ -e "$destination" || -L "$destination" ]]; then
       [[ -f "$destination" && ! -L "$destination" ]] && cmp -s -- "$member" "$destination" || return 1
     else
-      cp -p -- "$member" "$destination" || return 1
+      vw_timeout 1800 cp -p -- "$member" "$destination" || return 1
     fi
     members+=("$destination_prefix$(basename -- "$member")")
   done
-  if git -C "$REPO_DIR" add -- "${members[@]}"; then
-    git -C "$REPO_DIR" diff --cached --quiet || index_rc=$?
+  if vw_timeout 300 git -C "$REPO_DIR" add -- "${members[@]}"; then
+    vw_timeout 300 git -C "$REPO_DIR" diff --cached --quiet || index_rc=$?
   else
     index_rc=2
   fi
   if (( index_rc > 1 )) ||
     { (( index_rc == 1 )) && ! git_with_backup_identity commit -m "Vaultwarden encrypted backup $name"; }; then
-    if ! git -C "$REPO_DIR" reset -q -- "${members[@]}"; then
+    if ! vw_timeout 300 git -C "$REPO_DIR" reset -q -- "${members[@]}"; then
       echo "Could not clear the staged backup paths; inspect the GitHub worktree index before retrying." >&2
     fi
     echo "Could not commit the backup to the Git worktree; local ciphertext retained." >&2
     return 1
   fi
   for ((attempt=1; attempt<=GIT_PUSH_RETRIES; attempt++)); do
-    if git -C "$REPO_DIR" push origin "$GITHUB_BRANCH"; then
+    if vw_timeout 300 git -C "$REPO_DIR" push origin "$GITHUB_BRANCH"; then
       local_head=$(git -C "$REPO_DIR" rev-parse HEAD) || return 1
-      remote_head=$(git -C "$REPO_DIR" ls-remote --heads origin "refs/heads/$GITHUB_BRANCH") || return 1
+      remote_head=$(vw_timeout 300 git -C "$REPO_DIR" ls-remote --heads origin "refs/heads/$GITHUB_BRANCH") || return 1
       [[ "${remote_head%%$'\t'*}" == "$local_head" ]] || return 1
       for member in "${members[@]}"; do
-        git -C "$REPO_DIR" show "$local_head:$member" | cmp -s -- "$(dirname -- "$archive")/${member##*/}" - || return 1
+        vw_timeout 300 git -C "$REPO_DIR" show "$local_head:$member" | cmp -s -- "$(dirname -- "$archive")/${member##*/}" - || return 1
       done
       printf '%s\n' "$local_head" > "$TMP_ROOT/github-verified-commit"
       return $?
@@ -596,7 +596,7 @@ upload_snapshot() (
     if ((attempt < GIT_PUSH_RETRIES)); then
       echo "GitHub push attempt $attempt failed; refreshing remote state before retry."
       sleep "$GIT_RETRY_DELAY"
-      git -C "$REPO_DIR" fetch origin "+refs/heads/$GITHUB_BRANCH:refs/remotes/origin/$GITHUB_BRANCH" || return 1
+      vw_timeout 300 git -C "$REPO_DIR" fetch origin "+refs/heads/$GITHUB_BRANCH:refs/remotes/origin/$GITHUB_BRANCH" || return 1
       sync_branch || return 1
     fi
   done
@@ -669,6 +669,14 @@ def stop(signum, frame):
         return
     if process is not None:
         try:
+            os.killpg(process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            process.wait(timeout=0.3)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
             os.killpg(process.pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
@@ -717,7 +725,7 @@ prune_github_retention() (
   local -a deleted=()
   retention_cleanup() {
     [[ -f "$retention_repo/.git" ]] || return 0
-    git -C "$REPO_DIR" worktree remove --force "$retention_repo" || {
+    vw_timeout 300 git -C "$REPO_DIR" worktree remove --force "$retention_repo" || {
       echo "Could not unregister the temporary GitHub retention worktree: $retention_repo" >&2
       return 1
     }
@@ -734,18 +742,18 @@ prune_github_retention() (
   local graft_file
   graft_file=$(git -C "$REPO_DIR" rev-parse --git-path info/grafts) || return 1
   [[ ! -s "$graft_file" ]] || return 1
-  git -C "$REPO_DIR" fetch --quiet origin "+refs/heads/$GITHUB_BRANCH:refs/remotes/origin/$GITHUB_BRANCH" || return 1
+  vw_timeout 300 git -C "$REPO_DIR" fetch --quiet origin "+refs/heads/$GITHUB_BRANCH:refs/remotes/origin/$GITHUB_BRANCH" || return 1
   retention_head=$(git -C "$REPO_DIR" rev-parse --verify "refs/remotes/origin/$GITHUB_BRANCH^{commit}") || return 1
   [[ "$retention_head" =~ ^([[:xdigit:]]{40}|[[:xdigit:]]{64})$ ]] || return 1
   git -C "$REPO_DIR" cat-file -e "$retention_head^{commit}" || return 1
-  git -C "$REPO_DIR" worktree add --quiet --detach "$retention_repo" "$retention_head" || return 1
+  vw_timeout 300 git -C "$REPO_DIR" worktree add --quiet --detach "$retention_repo" "$retention_head" || return 1
 
   python3 "$STORAGE_TOOL" prune-github "$retention_repo" "$RETENTION_DAYS" "$BACKUP_DIR" --pending "$STATE_DIR/pending" > "$TMP_ROOT/retention-paths" || return 1
   mapfile -d '' -t deleted < "$TMP_ROOT/retention-paths"
   ((${#deleted[@]})) || return 0
-  git -C "$retention_repo" add -u -- "${deleted[@]}" || return 1
-  git -C "$retention_repo" -c user.name='Vaultwarden Backup' -c user.email='vaultwarden-backup@localhost' commit -qm 'Expire verified backup groups' || return 1
-  git -C "$retention_repo" push origin "HEAD:refs/heads/$GITHUB_BRANCH"
+  vw_timeout 300 git -C "$retention_repo" add -u -- "${deleted[@]}" || return 1
+  vw_timeout 300 git -C "$retention_repo" -c user.name='Vaultwarden Backup' -c user.email='vaultwarden-backup@localhost' commit -qm 'Expire verified backup groups' || return 1
+  vw_timeout 300 git -C "$retention_repo" push origin "HEAD:refs/heads/$GITHUB_BRANCH"
 )
 
 mkdir -p "$STATE_DIR/pending/github" "$STATE_DIR/pending/webdav"

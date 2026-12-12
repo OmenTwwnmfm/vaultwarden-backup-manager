@@ -266,7 +266,7 @@ manage_history() (
   repo_tmp="$temp/repo"
   make_ssh_command "$GITHUB_SSH_KEY"
   echo "正在读取 GitHub 当前分支的备份文件..."
-  git clone --quiet --depth 1 --single-branch --branch "$GITHUB_BRANCH" "$GITHUB_REPO" "$repo_tmp" || { err "克隆备份仓库失败。"; return 1; }
+  vw_timeout 300 git clone --quiet --depth 1 --single-branch --branch "$GITHUB_BRANCH" "$GITHUB_REPO" "$repo_tmp" || { err "克隆备份仓库失败。"; return 1; }
   git -C "$repo_tmp" config user.name "Vaultwarden Backup Manager"
   git -C "$repo_tmp" config user.email "vaultwarden-backup@localhost"
   python3 "$STORAGE_TOOL" local-list "$repo_tmp" > "$temp/inventory.tsv" || return 1
@@ -305,12 +305,12 @@ manage_history() (
       python3 "$STORAGE_TOOL" local-delete "$repo_tmp" "$file" --data-dir '' --repo-dir '' || return 1
       ;;
   esac
-  git -C "$repo_tmp" add -A || return 1
-  if git -C "$repo_tmp" diff --cached --quiet; then
+  vw_timeout 300 git -C "$repo_tmp" add -A || return 1
+  if vw_timeout 300 git -C "$repo_tmp" diff --cached --quiet; then
     info "没有文件变化，无需提交。"; pause; return 0
   fi
-  git -C "$repo_tmp" commit -m "Manage backup retention: ${file}" || return 1
-  git -C "$repo_tmp" push origin "$GITHUB_BRANCH" || { err "GitHub 推送失败，本地副本未改动。"; return 1; }
+  vw_timeout 300 git -C "$repo_tmp" commit -m "Manage backup retention: ${file}" || return 1
+  vw_timeout 300 git -C "$repo_tmp" push origin "$GITHUB_BRANCH" || { err "GitHub 推送失败，本地副本未改动。"; return 1; }
   if [[ "$action" != 3 && -d "$BACKUP_DIR" ]]; then
     local_archive=$(python3 "$STORAGE_TOOL" local-path "$BACKUP_DIR" "$file") || return 1
     if [[ -f "$local_archive" ]]; then

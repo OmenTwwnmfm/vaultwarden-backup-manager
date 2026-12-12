@@ -1,4 +1,6 @@
 from email.utils import parsedate_to_datetime
+from contextlib import contextmanager
+from functools import wraps
 from pathlib import Path
 import base64
 import hashlib
@@ -7,13 +9,23 @@ import os
 import re
 import shutil
 import ssl
+import socket
 import sys
+import threading
 import time
 import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 from vw_storage_layout import remote_name_valid
 from vw_storage_types import CHUNK_SIZE, WebDAVStatusError
+
+
+def bounded_webdav_operation(method):
+    @wraps(method)
+    def bounded(self, *args, **kwargs):
+        with self.operation_deadline():
+            return method(self, *args, **kwargs)
+    return bounded
 
 
 def parse_webdav_xml(content):
@@ -63,9 +75,47 @@ class WebDAVTransport:
         self._connection = None
         self._connection_pid = os.getpid()
         self._tls_context = None
+        self.operation_timeout = 1800
+        self._deadline = None
+        self._response_socket = None
+        self._deadline_expired = threading.Event()
+
+    def check_deadline(self):
+        if self._deadline is not None and (self._deadline_expired.is_set() or time.monotonic() >= self._deadline):
+            raise ValueError("WebDAV 操作超过总时限，本地密文已保留")
+
+    def expire_deadline(self):
+        self._deadline_expired.set()
+        connection = self._connection
+        sock = getattr(connection, "sock", None) or self._response_socket
+        if sock is not None:
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
+    @contextmanager
+    def operation_deadline(self):
+        if self._deadline is not None:
+            self.check_deadline()
+            yield
+            return
+        self._deadline_expired.clear()
+        self._deadline = time.monotonic() + self.operation_timeout
+        timer = threading.Timer(self.operation_timeout, self.expire_deadline)
+        timer.daemon = True
+        timer.start()
+        try:
+            yield
+            self.check_deadline()
+        finally:
+            timer.cancel()
+            timer.join()
+            self._deadline = None
 
     def close(self):
         connection, self._connection = self._connection, None
+        self._response_socket = None
         if connection is not None:
             connection.close()
 
@@ -75,8 +125,8 @@ class WebDAVTransport:
     def __exit__(self, *_):
         self.close()
 
-    @staticmethod
-    def retryable(error):
+    def retryable(self, error):
+        self.check_deadline()
         if isinstance(error, WebDAVStatusError):
             return error.status in (500, 502, 503, 504)
         return isinstance(error, (ConnectionError, TimeoutError, http.client.IncompleteRead, ssl.SSLEOFError))
@@ -108,6 +158,7 @@ class WebDAVTransport:
         return urllib.parse.urlunsplit((self.parsed.scheme, self.parsed.netloc, self.path, "", ""))
 
     def request(self, method, name="", body=None, headers=None):
+        self.check_deadline()
         if name and not remote_name_valid(name, temporary=True):
             raise ValueError("WebDAV 文件名无效")
         if self._connection is not None and getattr(self._connection, "sock", None) is None:
@@ -117,7 +168,8 @@ class WebDAVTransport:
             self._connection_pid = os.getpid()
         if self._connection is None:
             connection_type = http.client.HTTPSConnection if self.parsed.scheme == "https" else http.client.HTTPConnection
-            options = {"timeout": 60}
+            remaining = 60 if self._deadline is None else max(0.001, self._deadline - time.monotonic())
+            options = {"timeout": min(60, remaining)}
             if self.parsed.scheme == "https":
                 if self._tls_context is None:
                     self._tls_context = ssl.create_default_context()
@@ -126,21 +178,25 @@ class WebDAVTransport:
         connection = self._connection
         request_headers = {"Authorization": self.authorization, "Accept-Encoding": "identity"}
         request_headers.update(headers or {})
-        connection.request(method, self.path + urllib.parse.quote(name, safe="/"), body=body, headers=request_headers)
         try:
+            connection.request(method, self.path + urllib.parse.quote(name, safe="/"), body=body, headers=request_headers)
+            self._response_socket = connection.sock
             response = connection.getresponse()
+            self.check_deadline()
         except BaseException:
             self.close()
+            self.check_deadline()
             raise
         if response.status not in (200, 201, 204, 207):
             error = WebDAVStatusError(method, response.status)
             try:
-                response.read()
+                response.read(4096)
             finally:
                 self.finish_response(connection, response)
             raise error
         return connection, response
 
+    @bounded_webdav_operation
     def small_request(self, method, name="", body=None, headers=None, limit=4096, *, statuses=None):
         attempts = 3 if method in ("GET", "PROPFIND", "DELETE") else 1
         for attempt in range(attempts):
@@ -288,6 +344,7 @@ class WebDAVTransport:
         except (OSError, ValueError, ET.ParseError, http.client.HTTPException):
             print("WebDAV 临时对象清理未完成，下次上传会重试。", file=sys.stderr)
 
+    @bounded_webdav_operation
     def remote_digest(self, name):
         for attempt in range(3):
             try:
@@ -295,6 +352,7 @@ class WebDAVTransport:
                 try:
                     digest = hashlib.sha256()
                     while chunk := response.read(CHUNK_SIZE):
+                        self.check_deadline()
                         digest.update(chunk)
                     self.require_complete(response)
                 except BaseException:
@@ -307,6 +365,7 @@ class WebDAVTransport:
                     raise
                 time.sleep(attempt + 1)
 
+    @bounded_webdav_operation
     def upload_atomic(self, remote_name, source, length, expected, content_type):
         temporary = None
         created = False
@@ -388,6 +447,7 @@ class WebDAVTransport:
     def upload_bytes(self, remote_name, content):
         self.upload_atomic(remote_name, content, len(content), hashlib.sha256(content).hexdigest(), "text/plain")
 
+    @bounded_webdav_operation
     def download_file(self, name, target, expected, min_free_mb):
         reserve_bytes = int(min_free_mb) * 1024 * 1024
         if reserve_bytes < 0:
@@ -408,6 +468,7 @@ class WebDAVTransport:
                         os.chmod(target, 0o600)
                         digest, downloaded = hashlib.sha256(), 0
                         while chunk := response.read(CHUNK_SIZE):
+                            self.check_deadline()
                             downloaded += len(chunk)
                             remaining = max(0, expected_length - downloaded) if expected_length is not None else 0
                             if len(chunk) + remaining + reserve_bytes > shutil.disk_usage(target.parent).free:

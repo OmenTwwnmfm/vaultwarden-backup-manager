@@ -13,20 +13,23 @@ from vw_storage_integrity import checksum_value, file_digest, verify_local
 from vw_storage_layout import archive_leaf, archive_name_for_local_path, group_name, local_keep_paths, member_leaf, members_for, regular_file, remote_group_path, remote_keep_names, remote_members_for, remote_name_valid, resolve_remote_archive, resolve_remote_group
 from vw_storage_retention import prune_local, queued
 from vw_storage_signing import check_payload_signature, trusted_file
-from vw_storage_transport import WebDAVTransport, response_properties
+from vw_storage_transport import WebDAVTransport, bounded_webdav_operation, response_properties
 from vw_storage_types import MANIFEST_LIMIT, SIGNING_DIRECTORY, WebDAVStatusError
 
 
 class WebDAV(WebDAVTransport):
+    @bounded_webdav_operation
     def list_members(self):
         return set(self.directory_members())
 
+    @bounded_webdav_operation
     def list_archives(self, *, manifests=False):
         names = self.list_members()
         suffix = ".manifest.json.age" if manifests else ".tar.gz.age"
         matches = {member_leaf(name) for name in names if name.endswith(suffix) and name + ".sha256" in names}
         return sorted(matches, key=lambda name: re.search(r"\d{8}-\d{6}", name)[0], reverse=True)
 
+    @bounded_webdav_operation
     def list_details(self):
         details = self.directory_members(include_size=True)
         names = set(details)
@@ -89,6 +92,7 @@ class WebDAV(WebDAVTransport):
         remote_member = remote_members_for(remote_name)[expected_members.index(path.name)]
         return remote_member in names and file_digest(path) == self.remote_digest(remote_member)
 
+    @bounded_webdav_operation
     def prune(self, local_directory, days, minimum, pending=None, *, local_days=None, signing_directory=SIGNING_DIRECTORY):
         if days < 0 or minimum < 1 or (local_days is not None and local_days < 1):
             raise ValueError("WebDAV 保留配置无效")
@@ -150,6 +154,7 @@ class WebDAV(WebDAVTransport):
                 return self.matching_replica(path, names)
             prune_local(local_directory, local_days, replica=replica_check, pending=pending)
 
+    @bounded_webdav_operation
     def upload(self, archive):
         archive = Path(archive)
         verify_local(archive)
@@ -201,6 +206,7 @@ class WebDAV(WebDAVTransport):
         for path, remote_name, expected in pending:
             self.upload_file_as(path, remote_name, expected)
 
+    @bounded_webdav_operation
     def delete_remote(self, name):
         names = self.list_members()
         remote_name = resolve_remote_archive(names, name)
@@ -230,6 +236,7 @@ class WebDAV(WebDAVTransport):
         if confirmed_collection:
             self.small_request("DELETE", group + "/")
 
+    @bounded_webdav_operation
     def set_keep(self, name, protected):
         names = self.list_members()
         remote_name = resolve_remote_archive(names, name)
@@ -268,6 +275,7 @@ class WebDAV(WebDAVTransport):
             raise
         return created
 
+    @bounded_webdav_operation
     def download(self, name, directory, min_free_mb=0):
         archive_name = archive_leaf(name)
         remote_archive = resolve_remote_archive(self.list_members(), archive_name)
@@ -293,6 +301,7 @@ class WebDAV(WebDAVTransport):
             raise
         return target
 
+    @bounded_webdav_operation
     def download_manifest(self, archive_name, directory):
         archive_name = archive_leaf(archive_name)
         remote_prefix = resolve_remote_group(self.list_members(), archive_name)

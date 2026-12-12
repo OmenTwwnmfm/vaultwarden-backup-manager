@@ -7,7 +7,7 @@ clone_for_restore() {
   local url="$1" branch="$2" dest="$3" key="$4"
   make_ssh_command "$key"
   if [[ -e "$dest" ]]; then rm -rf -- "$dest"; fi
-  git clone --quiet --depth 1 --single-branch --branch "$branch" "$url" "$dest"
+  vw_timeout 300 git clone --quiet --depth 1 --single-branch --branch "$branch" "$url" "$dest"
 }
 
 choose_backup_name() {
@@ -175,7 +175,7 @@ finish_restore() {
 rollback_from_snapshot() {
   local container="$1" data_dir="$2" identity="$3" rollback_archive="$4"
   vw_require_single_data_mount "$container" "$data_dir" || return 1
-  find "$data_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || return 1
+  vw_timeout 300 find "$data_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} + || return 1
   age -d -i "$identity" "$rollback_archive" | tar --numeric-owner --same-owner -xzpf - -C "$data_dir" || return 1
   [[ -f "$data_dir/db.sqlite3" ]]
 }
@@ -234,7 +234,7 @@ restore_from_github() (
   }
   while ! VW_ALLOW_UNSIGNED="$ALLOW_UNSIGNED" VW_TRUSTED_SIGNER="${VW_TRUSTED_SIGNER:-}" VW_MIN_FREE_MB="${MIN_FREE_MB:-512}" VW_STORAGE_TOOL="$STORAGE_TOOL" bash "$RESTORE_SCRIPT" "$archive" "$identity" "$staging"; do
     err "校验或解密失败，原数据尚未修改。请重输此备份对应的私钥，或输入 0 返回。"
-    [[ ! -e "$staging" ]] || find "$staging" -xdev -depth -delete || return 1
+    [[ ! -e "$staging" ]] || vw_timeout 300 find "$staging" -xdev -depth -delete || return 1
     read_matching_age_identity identity "此备份对应的 age 私钥文件路径" "$identity" || return 0
   done
   ok "已解密并暂存到：$staging/data"
@@ -268,8 +268,8 @@ restore_from_github() (
     return 1
   fi
   [[ "${MIN_FREE_MB:-}" =~ ^[0-9]+$ ]] || { err "恢复空间阈值配置无效。"; rm -rf -- "$staging" "$temp_root"; return 1; }
-  CURRENT_DATA_BYTES=$(du -sb "$data_dir" | awk '{print $1}') || { err "无法读取当前数据目录大小。"; rm -rf -- "$staging" "$temp_root"; return 1; }
-  RESTORE_DATA_BYTES=$(du -sb "$staging/data" | awk '{print $1}') || { err "无法读取恢复暂存目录大小。"; rm -rf -- "$staging" "$temp_root"; return 1; }
+  CURRENT_DATA_BYTES=$(vw_timeout 300 du -sb "$data_dir" | awk '{print $1}') || { err "无法读取当前数据目录大小。"; rm -rf -- "$staging" "$temp_root"; return 1; }
+  RESTORE_DATA_BYTES=$(vw_timeout 300 du -sb "$staging/data" | awk '{print $1}') || { err "无法读取恢复暂存目录大小。"; rm -rf -- "$staging" "$temp_root"; return 1; }
   [[ "$CURRENT_DATA_BYTES" =~ ^[0-9]+$ && "$RESTORE_DATA_BYTES" =~ ^[0-9]+$ ]] || { err "无法确定当前或恢复数据大小。"; rm -rf -- "$staging" "$temp_root"; return 1; }
   MIN_FREE_BYTES=$((MIN_FREE_MB * 1024 * 1024))
   RESTORE_TARGET_REQUIRED=$(( RESTORE_DATA_BYTES > CURRENT_DATA_BYTES ? RESTORE_DATA_BYTES - CURRENT_DATA_BYTES : 0 ))
@@ -395,7 +395,7 @@ restore_from_github() (
   if [[ "${VW_CONTAINER_STOPPED_BY_HELPER:-0}" == 1 ]]; then stopped_by_script=1; fi
   echo "正在替换 /data 目录内容..."
   data_change_started=1
-  if ! find "$data_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; then
+  if ! vw_timeout 300 find "$data_dir" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; then
     err "清理原 /data 目录内容失败，正在回滚。"
     if rollback_from_snapshot "$container" "$data_dir" "$identity" "$rollback_archive"; then
       rollback_ok=1
@@ -410,7 +410,7 @@ restore_from_github() (
     return 1
   fi
 
-  if ! cp -a "$staging/data/." "$data_dir/" || [[ ! -f "$data_dir/db.sqlite3" ]]; then
+  if ! vw_timeout 1800 cp -a "$staging/data/." "$data_dir/" || [[ ! -f "$data_dir/db.sqlite3" ]]; then
     err "复制恢复数据失败，正在从加密的恢复前快照回滚。"
     if rollback_from_snapshot "$container" "$data_dir" "$identity" "$rollback_archive"; then
       rollback_ok=1
@@ -583,7 +583,7 @@ verify_github_backup() (
   }
   while ! VW_ALLOW_UNSIGNED="$ALLOW_UNSIGNED" VW_TRUSTED_SIGNER="${VW_TRUSTED_SIGNER:-}" VW_MIN_FREE_MB="${MIN_FREE_MB:-512}" VW_STORAGE_TOOL="$STORAGE_TOOL" bash "$RESTORE_SCRIPT" "$archive" "$identity" "$staging"; do
     err "解密或归档检查失败，请重输此备份对应的私钥，或输入 0 返回。"
-    [[ ! -e "$staging" ]] || find "$staging" -xdev -depth -delete || return 1
+    [[ ! -e "$staging" ]] || vw_timeout 300 find "$staging" -xdev -depth -delete || return 1
     read_matching_age_identity identity "此备份对应的 age 私钥文件路径" "$identity" || return 0
   done
   echo
@@ -658,7 +658,7 @@ restore_rehearsal() (
   }
   while ! VW_ALLOW_UNSIGNED="$ALLOW_UNSIGNED" VW_TRUSTED_SIGNER="${VW_TRUSTED_SIGNER:-}" VW_MIN_FREE_MB="${MIN_FREE_MB:-512}" VW_STORAGE_TOOL="$STORAGE_TOOL" bash "$RESTORE_SCRIPT" "$archive" "$identity" "$staging"; do
     err "备份解密或 SQLite 检查失败，请重输此备份对应的私钥，或输入 0 返回。"
-    [[ ! -e "$staging" ]] || find "$staging" -xdev -depth -delete || return 1
+    [[ ! -e "$staging" ]] || vw_timeout 300 find "$staging" -xdev -depth -delete || return 1
     read_matching_age_identity identity "此备份对应的 age 私钥文件路径" "$identity" || return 0
   done
   local deep_check integrity_result
@@ -715,10 +715,10 @@ view_deployment_manifest() (
   original="$SELECTED_ARCHIVE"
   mkdir -m 700 "$temp/checked" || return 1
   file="$temp/checked/${original##*/}"
-  cp -- "$original" "$file" && cp -- "$original.sha256" "$file.sha256" || return 1
+  vw_timeout 1800 cp -- "$original" "$file" && vw_timeout 1800 cp -- "$original.sha256" "$file.sha256" || return 1
   if [[ -e "$original.sha256.sig" || -L "$original.sha256.sig" ]]; then
     [[ -f "$original.sha256.sig" && ! -L "$original.sha256.sig" ]] || return 1
-    cp -- "$original.sha256.sig" "$file.sha256.sig" || return 1
+    vw_timeout 1800 cp -- "$original.sha256.sig" "$file.sha256.sig" || return 1
   fi
   python3 "$STORAGE_TOOL" verify-member "$file" || return 1
   accept_backup_signature "$file" || {

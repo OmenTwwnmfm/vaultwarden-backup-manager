@@ -11,6 +11,8 @@ vw_perf_user_wait_end() { return 0; }
 
 sed -n '/^show_backup_locations() {/,/^}/p; /^choose_backup_name() {/,/^}/p; /^print_history_actions() {/,/^}/p; /^read_history_action() {/,/^}/p; /^read_history_index() {/,/^}/p; /^confirm_history_action() {/,/^}/p; /^print_history_entry() {/,/^}/p; /^manage_backup_history() {/,/^}/p; /^manage_local_backups() (/,/^)/p; /^manage_history() (/,/^)/p; /^clone_for_restore() {/,/^}/p; /^main_menu_entries() {/,/^}/p; /^run_menu_entry() {/,/^}/p; /^render_main_menu() {/,/^}/p; /^main_menu() {/,/^}/p' "$ROOT/scripts/vw-manager.sh" "$ROOT"/scripts/manager-*.sh > "$TMP/functions.sh"
 source "$TMP/functions.sh"
+# Keep this in-process mock executable through the shared command boundary.
+vw_timeout() { shift; "$@"; }
 
 STORAGE_TOOL=mock-storage-tool
 BACKUP_LOCK_FILE="$TMP/vw-backup.lock"

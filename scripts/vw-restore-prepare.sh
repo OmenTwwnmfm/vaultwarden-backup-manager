@@ -78,11 +78,11 @@ trap 'exit 129' HUP
 mkdir -m 700 -- "$STAGING/ciphertext"
 archive_copy="$STAGING/ciphertext/$(basename -- "$ARCHIVE")"
 echo "正在校验密文副本的 SHA256 和签名..."
-cp -- "$ARCHIVE" "$archive_copy"
-cp -- "$ARCHIVE.sha256" "$archive_copy.sha256"
+timeout --signal=TERM --kill-after=5s 1800s cp -- "$ARCHIVE" "$archive_copy"
+timeout --signal=TERM --kill-after=5s 1800s cp -- "$ARCHIVE.sha256" "$archive_copy.sha256"
 if [[ -e "$ARCHIVE.sha256.sig" || -L "$ARCHIVE.sha256.sig" ]]; then
   [[ -f "$ARCHIVE.sha256.sig" && ! -L "$ARCHIVE.sha256.sig" ]] || exit 1
-  cp -- "$ARCHIVE.sha256.sig" "$archive_copy.sha256.sig"
+  timeout --signal=TERM --kill-after=5s 1800s cp -- "$ARCHIVE.sha256.sig" "$archive_copy.sha256.sig"
 fi
 python3 "$STORAGE_TOOL" verify "$archive_copy"
 if [[ -n "${VW_TRUSTED_SIGNER:-}" ]]; then
@@ -133,7 +133,7 @@ read -r ARCHIVE_DATA_BYTES < "$STAGING/extracted-bytes"
 [[ "$ARCHIVE_DATA_BYTES" =~ ^[0-9]+$ ]] || { echo "错误：无法确定归档展开后的数据大小。" >&2; exit 1; }
 rm -f -- "$STAGING/extracted-bytes"
 echo "[耗时] 单遍解密（安全扫描并解压到暂存目录）：$(pass_seconds "$extract_started") 秒"
-unexpected_entry=$(find "$STAGING/data" \( \( ! -type f ! -type d \) -o -type f -links +1 -o -perm /6000 \) -print -quit)
+unexpected_entry=$(timeout --signal=TERM --kill-after=5s 300s find "$STAGING/data" \( \( ! -type f ! -type d \) -o -type f -links +1 -o -perm /6000 \) -print -quit)
 [[ -z "$unexpected_entry" ]] || { echo "错误：解压目录包含不允许的条目。" >&2; exit 1; }
 rm -f -- "$archive_copy" "$archive_copy.sha256" "$archive_copy.sha256.sig"
 rmdir -- "$STAGING/ciphertext"

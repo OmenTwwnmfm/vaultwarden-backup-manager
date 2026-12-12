@@ -1739,6 +1739,18 @@ class PersistentDAVHandler(DAVHandler):
         elif failure == "after_commit":
             with patch.object(self, "send_content", side_effect=self.disconnect):
                 original()
+        elif failure == "slow_stream":
+            self.send_response(200)
+            self.send_header("Content-Length", "100000")
+            self.end_headers()
+            try:
+                for _ in range(100):
+                    self.wfile.write(b"x" * 100)
+                    self.wfile.flush()
+                    time.sleep(0.02)
+            except (OSError, ValueError):
+                pass
+            self.close_connection = True
         elif failure == "truncated":
             name = urllib.parse.unquote(self.path).removeprefix(self.server.base)
             content = self.server.files[name]
@@ -1771,6 +1783,20 @@ class WebDAVPersistentTests(unittest.TestCase):
     handler = PersistentDAVHandler
     setUp = WebDAVTests.setUp
     tearDown = WebDAVTests.tearDown
+
+    def test_total_deadline_stops_continuous_reads_and_removes_partial_download(self):
+        self.client.operation_timeout = 0.15
+        self.server.failures["GET"] = ["slow_stream"]
+        started = time.monotonic()
+        with self.assertRaisesRegex(ValueError, "总时限"):
+            self.client.remote_digest(NAME)
+        self.assertLess(time.monotonic() - started, 1.5)
+        self.server.failures["GET"] = ["slow_stream"]
+        target = self.directory / "partial-download"
+        with self.assertRaisesRegex(ValueError, "总时限"):
+            self.client.download_file(NAME, target, "0" * 64, 0)
+        self.assertFalse(target.exists())
+        self.assertTrue(self.archive.exists())
 
     def test_upload_reuses_connection_snapshot_and_both_actual_reads(self):
         group = storage_layout.group_name(NAME)

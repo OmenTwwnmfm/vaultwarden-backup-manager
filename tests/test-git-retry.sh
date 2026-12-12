@@ -68,6 +68,8 @@ chmod +x "$TMP/bin/"*
 
 sed -n '/^upload_snapshot() (/,/^)/p' "$ROOT/scripts/vw-backup.sh" > "$TMP/upload-snapshot.sh"
 source "$TMP/upload-snapshot.sh"
+# shellcheck disable=SC1091
+source "$ROOT/scripts/vw-common.sh"
 
 VW_TEST_REAL_GIT="$(command -v git)"
 VW_TEST_REAL_PYTHON="$(command -v python3)"
