@@ -46,6 +46,14 @@ exec "$VW_TEST_REAL_PYTHON" "$@"
 PYTHON
 cat > "$TMP/bin/git" <<'GIT'
 #!/usr/bin/env bash
+if [[ "$1" == -C && "$2" == "${VW_TEST_REPO:-}" ]]; then
+  printf '%s\n' "$3" >> "$VW_TEST_COMMANDS"
+  if [[ "$3" == fetch && "${VW_TEST_FETCH_FAIL:-0}" == 1 ]]; then
+    printf 'injected fetch failure\n' >&2
+    exit 1
+  fi
+  if [[ "$3" == ls-remote && "${VW_TEST_REMOTE_FAIL:-0}" == 1 ]]; then exit 1; fi
+fi
 if [[ "$1" == -C && "$3" == push && ! -e "$VW_TEST_INJECTED" ]]; then
   touch "$VW_TEST_INJECTED"
   printf 'remote change\n' > "$VW_TEST_SIDE/remote-change.txt"
@@ -71,6 +79,7 @@ export PATH="$TMP/bin:$PATH"
 
 STORAGE_TOOL="$VW_TEST_STORAGE"
 REPO_DIR="$TMP/repo"
+export VW_TEST_REPO="$REPO_DIR" VW_TEST_COMMANDS="$TMP/git-commands"
 GITHUB_REPO="$(git -C "$REPO_DIR" remote get-url origin)"
 GITHUB_BRANCH=main
 GITHUB_SSH_KEY="$TMP/key"
@@ -119,3 +128,21 @@ git -C "$REPO_DIR" push --quiet origin main
 upload_snapshot github "$BACKUP_DIR/$archive_name"
 [[ -f "$REPO_DIR/$archive_name" && ! -f "$REPO_DIR/${archive_name%.tar.gz.age}/$archive_name" ]]
 echo 'PASS: pending legacy upload stays flat and verifies without migration'
+
+: > "$VW_TEST_COMMANDS"
+upload_snapshot github "$BACKUP_DIR/$archive_name"
+[[ $(grep -c '^fetch$' "$VW_TEST_COMMANDS") == 1 ]]
+[[ $(grep -c '^ls-remote$' "$VW_TEST_COMMANDS") == 1 ]]
+echo 'PASS: existing branch uses one fetch and retains independent post-push remote verification'
+
+: > "$VW_TEST_COMMANDS"
+if VW_TEST_FETCH_FAIL=1 upload_snapshot github "$BACKUP_DIR/$archive_name"; then exit 1; fi
+if grep -qx push "$VW_TEST_COMMANDS"; then exit 1; fi
+if VW_TEST_FETCH_FAIL=1 VW_TEST_REMOTE_FAIL=1 upload_snapshot github "$BACKUP_DIR/$archive_name"; then exit 1; fi
+echo 'PASS: failed fetch and failed branch discovery retain ciphertext and fail closed'
+
+git -C "$TMP/remote.git" update-ref -d refs/heads/main
+git -C "$REPO_DIR" show-ref --verify --quiet refs/remotes/origin/main
+upload_snapshot github "$BACKUP_DIR/$archive_name"
+[[ $(git -C "$TMP/remote.git" rev-parse refs/heads/main) == "$(git -C "$REPO_DIR" rev-parse HEAD)" ]]
+echo 'PASS: absent branch with stale tracking state is recreated and independently verified'

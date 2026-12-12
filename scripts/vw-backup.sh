@@ -497,7 +497,7 @@ vw_require_free_space /var/tmp "$MIN_FREE_BYTES" "临时目录" || { FAILURE_REA
 AVAILABLE_BYTES=$(df -PB1 -- "$BACKUP_DIR" | awk 'NR==2 {print $4}')
 echo "Available backup disk: $(vw_format_bytes "$AVAILABLE_BYTES")"
 upload_snapshot() (
-  local target="$1" archive="$2" name manifest member remote_head local_head attempt existing_url index_rc=0
+  local target="$1" archive="$2" name manifest member remote_head local_head attempt existing_url fetch_log index_rc=0
   git_with_backup_identity() {
     git -C "$REPO_DIR" -c user.name='Vaultwarden Backup' -c user.email='vaultwarden-backup@localhost' "$@"
   }
@@ -527,9 +527,16 @@ upload_snapshot() (
   printf -v GIT_SSH_COMMAND 'ssh -i %q -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=3 -o StrictHostKeyChecking=yes -o UserKnownHostsFile=/root/.ssh/known_hosts' "$GITHUB_SSH_KEY"
   export GIT_SSH_COMMAND
   export GIT_TERMINAL_PROMPT=0
-  remote_head=$(git -C "$REPO_DIR" ls-remote --heads origin "refs/heads/$GITHUB_BRANCH") || return 1
+  fetch_log=$(mktemp "$TMP_ROOT/github-fetch.XXXXXX") || return 1
+  if git -C "$REPO_DIR" fetch origin "+refs/heads/$GITHUB_BRANCH:refs/remotes/origin/$GITHUB_BRANCH" 2>"$fetch_log"; then
+    cat -- "$fetch_log" >&2
+    remote_head=$(git -C "$REPO_DIR" rev-parse --verify "refs/remotes/origin/$GITHUB_BRANCH") || return 1
+  else
+    remote_head=$(git -C "$REPO_DIR" ls-remote --heads origin "refs/heads/$GITHUB_BRANCH") || { cat -- "$fetch_log" >&2; return 1; }
+    if [[ -n "$remote_head" ]]; then cat -- "$fetch_log" >&2; return 1; fi
+  fi
+  rm -- "$fetch_log" || return 1
   if [[ -n "$remote_head" ]]; then
-    git -C "$REPO_DIR" fetch origin "+refs/heads/$GITHUB_BRANCH:refs/remotes/origin/$GITHUB_BRANCH" || return 1
     if ! git -C "$REPO_DIR" show-ref --verify --quiet "refs/heads/$GITHUB_BRANCH"; then
       git -C "$REPO_DIR" switch -c "$GITHUB_BRANCH" --track "origin/$GITHUB_BRANCH" || return 1
     fi
