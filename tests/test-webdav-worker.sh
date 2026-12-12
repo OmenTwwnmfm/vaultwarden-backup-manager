@@ -38,7 +38,7 @@ vw_require_single_data_mount() { return 0; }
 vw_notify() { printf '%s\n' "$1" >> "$VW_TEST_ROOT/notifications"; }
 vw_format_bytes() { printf '%s bytes' "$1"; }
 COMMON
-sed -n '/^vw_timeout() {/,/^}/p; /^vw_docker() {/,/^}/p; /^vw_github_warn_mib() {/,/^}/p' "$ROOT/scripts/vw-common.sh" >> "$TMP/common.sh"
+sed -n '/^vw_timeout() {/,/^}/p; /^vw_docker() {/,/^}/p; /^vw_data_preflight() {/,/^}/p; /^vw_github_warn_mib() {/,/^}/p' "$ROOT/scripts/vw-common.sh" >> "$TMP/common.sh"
 {
   printf '\nif [[ "${VW_TEST_REAL_PERF:-0}" == 1 ]]; then\n'
   sed -n '/^# ---- Performance metrics/,$p' "$ROOT/scripts/vw-common.sh"

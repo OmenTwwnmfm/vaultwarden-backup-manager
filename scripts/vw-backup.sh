@@ -462,7 +462,12 @@ echo "Health: $VW_DETECTED_HEALTH"
 if [[ "$VW_DETECTED_HEALTH" == "unhealthy" ]]; then FAILURE_REASON="Vaultwarden container health is unhealthy before backup"; echo "ERROR: $FAILURE_REASON"; exit 1; fi
 echo "Complete /data host path: $DATA_DIR"
 [[ -s "$DATA_DIR/db.sqlite3" ]] || { FAILURE_REASON="db.sqlite3 missing or empty"; echo "ERROR: $FAILURE_REASON"; exit 1; }
-UNSUPPORTED_ENTRY=$(vw_timeout 300 find "$DATA_DIR" -mindepth 1 \( -type l -o -type b -o -type c -o -type p -o \( -type f -links +1 \) -o -perm /6000 \) -print -quit)
+vw_data_preflight "$DATA_DIR" > "$TMP_ROOT/data-preflight" || exit $?
+mapfile -d '' -t DATA_PREFLIGHT < "$TMP_ROOT/data-preflight"
+[[ ${#DATA_PREFLIGHT[@]} == 3 && "${DATA_PREFLIGHT[1]}" =~ ^[0-9]+$ && "${DATA_PREFLIGHT[2]}" =~ ^[0-9]+$ ]] || exit 1
+UNSUPPORTED_ENTRY="${DATA_PREFLIGHT[0]}"
+SOURCE_BYTES="${DATA_PREFLIGHT[1]}"
+DB_BYTES="${DATA_PREFLIGHT[2]}"
 if [[ -n "$UNSUPPORTED_ENTRY" ]]; then
   FAILURE_REASON="/data contains a link or special permission/file type that secure restore does not accept: $UNSUPPORTED_ENTRY"
   echo "ERROR: $FAILURE_REASON"
@@ -480,8 +485,6 @@ if [[ "$UPLOAD_TARGET" == github || "$SECONDARY_TARGET" == github || -d "$STATE_
   fi
 fi
 MIN_FREE_BYTES=$((MIN_FREE_MB * 1024 * 1024))
-SOURCE_BYTES=$(vw_timeout 300 du -sb "$DATA_DIR" | awk '{print $1}')
-DB_BYTES=$(stat -c '%s' "$DATA_DIR/db.sqlite3")
 echo "Source /data size: $(vw_format_bytes "$SOURCE_BYTES")"
 echo "SQLite db.sqlite3: $(vw_format_bytes "$DB_BYTES")"
 

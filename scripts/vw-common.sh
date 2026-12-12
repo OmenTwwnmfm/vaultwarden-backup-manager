@@ -53,6 +53,107 @@ finally:
 ' "$@"
 }
 
+vw_data_preflight() {
+  vw_timeout 300 python3 - "$1" <<'PY'
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+
+root = sys.argv[1]
+flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+root_metadata = os.lstat(root)
+root_fd = None
+source_bytes = root_metadata.st_size
+database_bytes = None
+unsupported = ""
+seen = {(root_metadata.st_dev, root_metadata.st_ino)}
+
+# Reopen the checked directory chain from the root so deep trees use a bounded
+# number of descriptors. Each chain node retains the identity observed earlier.
+def open_directory(chain):
+    components = []
+    while chain is not None:
+        name, identity, chain = chain
+        components.append((name, identity))
+    descriptor = os.dup(root_fd)
+    try:
+        for name, identity in reversed(components):
+            child = os.open(name, flags, dir_fd=descriptor)
+            os.close(descriptor)
+            descriptor = child
+            current = os.fstat(descriptor)
+            if (current.st_dev, current.st_ino) != identity:
+                raise ValueError("data directory changed during preflight")
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+try:
+    if stat.S_ISLNK(root_metadata.st_mode):
+        # GNU find -P does not descend into a symbolic-link command-line root.
+        database_bytes = os.lstat(os.path.join(root, "db.sqlite3")).st_size
+    else:
+        # GNU and uutils du differ on directory apparent sizes. Probe one empty
+        # private directory so the combined walk keeps the installed du policy.
+        with tempfile.TemporaryDirectory(prefix="vbm-size-probe-") as probe:
+            directory_size = os.lstat(probe).st_size
+            reported = int(subprocess.check_output(["du", "-sb", "--", probe]).split()[0])
+        if reported not in (0, directory_size):
+            raise ValueError("unsupported directory size accounting")
+        include_directories = reported == directory_size
+        source_bytes = root_metadata.st_size if include_directories else 0
+        root_fd = os.open(root, flags)
+        opened = os.fstat(root_fd)
+        if (opened.st_dev, opened.st_ino) != (root_metadata.st_dev, root_metadata.st_ino):
+            raise ValueError("data root changed during preflight")
+        pending = [(None, "", True, None)]
+        while pending and not unsupported:
+            chain, relative, count_size, metadata = pending.pop()
+            if metadata is not None:
+                mode = metadata.st_mode
+                if (stat.S_ISLNK(mode) or stat.S_ISBLK(mode) or stat.S_ISCHR(mode)
+                        or stat.S_ISFIFO(mode) or (stat.S_ISREG(mode) and metadata.st_nlink > 1)
+                        or mode & 0o6000):
+                    unsupported = os.path.join(root, relative).rstrip("\n")
+                    break
+                if relative == "db.sqlite3":
+                    database_bytes = metadata.st_size
+                identity = (metadata.st_dev, metadata.st_ino)
+                unique = identity not in seen
+                if stat.S_ISDIR(mode) or metadata.st_nlink > 1:
+                    seen.add(identity)
+                if count_size and unique and (include_directories or not stat.S_ISDIR(mode)):
+                    source_bytes += metadata.st_size
+                if not stat.S_ISDIR(mode):
+                    continue
+                count_size = count_size and unique
+                parent = chain
+                while parent is not None:
+                    if parent[1] == identity:
+                        raise ValueError("data directory loop during preflight")
+                    parent = parent[2]
+                chain = (os.path.basename(relative), identity, chain)
+            descriptor = open_directory(chain)
+            try:
+                with os.scandir(descriptor) as entries:
+                    members = [(entry.name, entry.stat(follow_symlinks=False)) for entry in entries]
+                pending.extend((chain, os.path.join(relative, name), count_size, child)
+                               for name, child in reversed(members))
+            finally:
+                os.close(descriptor)
+    if not unsupported and database_bytes is None:
+        raise ValueError("database disappeared during preflight")
+    values = (os.fsencode(unsupported), str(source_bytes).encode(), str(database_bytes or 0).encode())
+    sys.stdout.buffer.write(b"\0".join(values) + b"\0")
+finally:
+    if root_fd is not None:
+        os.close(root_fd)
+PY
+}
+
 vw_docker() {
   vw_timeout "${DOCKER_TIMEOUT_SECONDS:-45}" docker "$@"
 }
