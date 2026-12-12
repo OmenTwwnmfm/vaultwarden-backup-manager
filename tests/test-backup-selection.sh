@@ -41,6 +41,9 @@ select_source_archive local-fixed "$TMP/select" manifest <<< '1'
 [[ "$SELECTED_ARCHIVE" == "$BACKUP_DIR/${name%.tar.gz.age}/$manifest" ]]
 select_source_archive local-fixed "$TMP/select" <<< '1'
 printf 'payload changed' >> "$SELECTED_ARCHIVE"
+select_source_archive local-fixed "$TMP/select" archive prepare <<< '1'
+read_choice() { printf -v "$1" '%s' 2; }
+select_source_archive choose "$TMP/select" archive prepare <<< '1'
 if select_source_archive local-fixed "$TMP/select" <<< '1'; then
   echo 'FAIL: selection accepted changed ciphertext' >&2
   exit 1

@@ -37,7 +37,7 @@ read_matching_age_identity() {
 }
 
 select_source_archive() {
-  local source="$1" temp_root="$2" repo_tmp="$2/repository" kind="${3:-archive}" key listing="$2/archives.txt"
+  local source="$1" temp_root="$2" repo_tmp="$2/repository" kind="${3:-archive}" verification="${4:-immediate}" key listing="$2/archives.txt"
   local list_option=--archives verify_command=verify
   if [[ "$kind" == manifest ]]; then
     list_option=--manifests
@@ -52,7 +52,7 @@ select_source_archive() {
         3) source=webdav ;;
         *) err "来源无效。"; return 1 ;;
       esac
-      select_source_archive "$source" "$temp_root" "$kind"
+      select_source_archive "$source" "$temp_root" "$kind" "$verification"
       return $?
       ;;
     github)
@@ -95,7 +95,9 @@ select_source_archive() {
       ;;
     *) err "备份来源无效。"; return 1 ;;
   esac
-  python3 "$STORAGE_TOOL" "$verify_command" "$SELECTED_ARCHIVE" || return 1
+  if [[ "$kind" == manifest || "$verification" != prepare ]]; then
+    python3 "$STORAGE_TOOL" "$verify_command" "$SELECTED_ARCHIVE" || return 1
+  fi
 }
 
 local_backup_actions() {
@@ -208,7 +210,7 @@ restore_from_github() (
   local acquisition_stage="$source"
   [[ "$source" == choose ]] && acquisition_stage=backup
   vw_perf_stage_begin "${acquisition_stage}_acquire_backup"
-  select_source_archive "$source" "$temp_root" || selection_rc=$?
+  select_source_archive "$source" "$temp_root" archive prepare || selection_rc=$?
   if (( selection_rc == 2 )); then return 0; elif (( selection_rc != 0 )); then return 1; fi
   archive="$SELECTED_ARCHIVE"
   vw_perf_stage_end success
@@ -363,7 +365,7 @@ restore_from_github() (
   fi
   (cd "${rollback_archive%/*}" && sha256sum "$(basename "$rollback_archive")" > "$(basename "$rollback_archive").sha256")
   python3 "$STORAGE_TOOL" sign "$rollback_archive" || { err "回滚快照签名失败，生产数据尚未替换。"; return 1; }
-  if ! (cd "${rollback_archive%/*}" && sha256sum -c "$(basename "$rollback_archive").sha256") || ! age -d -i "$identity" "$rollback_archive" | tar -tzf - >/dev/null; then
+  if ! (cd "${rollback_archive%/*}" && sha256sum -c "$(basename "$rollback_archive").sha256"); then
     err "恢复前回滚快照校验失败，生产数据尚未替换。"
     rm -f -- "$rollback_archive" "$rollback_archive.sha256" "$rollback_archive.sha256.sig"
     if ((was_running == 1)); then
@@ -558,7 +560,7 @@ verify_github_backup() (
   flock -n 8 || { err "另一个备份、恢复或清理操作正在运行。"; return 1; }
   temp_root=$(mktemp -d "/var/tmp/vw-${source}-verify.XXXXXX")
   chmod 700 "$temp_root"
-  select_source_archive "$source" "$temp_root" || selection_rc=$?
+  select_source_archive "$source" "$temp_root" archive prepare || selection_rc=$?
   if (( selection_rc == 2 )); then return 0; elif (( selection_rc != 0 )); then return 1; fi
   archive="$SELECTED_ARCHIVE"
   [[ -s "$archive" && -s "$archive.sha256" ]] || { err "备份文件或 SHA256 文件不存在/为空。"; return 1; }
@@ -641,7 +643,7 @@ restore_rehearsal() (
   vw_docker image inspect "$image" >/dev/null 2>&1 || { err "生产镜像 ID 在本机不存在：$image。"; return 1; }
   temp_root=$(mktemp -d /var/tmp/vw-drill.XXXXXX); chmod 700 "$temp_root"
   vw_require_free_space "$temp_root" "$((MIN_FREE_MB * 1024 * 1024))" "恢复演练下载目录" || return 1
-  select_source_archive choose "$temp_root" || selection_rc=$?
+  select_source_archive choose "$temp_root" archive prepare || selection_rc=$?
   if (( selection_rc == 2 )); then return 0; elif (( selection_rc != 0 )); then return 1; fi
   archive="$SELECTED_ARCHIVE"
   read_matching_age_identity identity "原 age 私钥文件路径" "${AGE_IDENTITY_DEFAULT:-/root/vw-age-identity.txt}" || return 0

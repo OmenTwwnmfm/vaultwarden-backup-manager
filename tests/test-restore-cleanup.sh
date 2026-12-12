@@ -12,30 +12,30 @@ archive_name=vw-20261122-000001.tar.gz.age
 
 cat > "$TMP/bin/age" <<'AGE'
 #!/usr/bin/env bash
+printf 'decrypt\n' >> "$VW_TEST_AGE_CALLS"
 tail -n +2 -- "$4"
 AGE
 cat > "$TMP/bin/sqlite3" <<'SQLITE'
 #!/usr/bin/env bash
 if [[ "$VW_TEST_FAIL" == sqlite ]]; then echo 'database not ok'; else echo ok; fi
 SQLITE
-cat > "$TMP/bin/tar" <<'TAR'
-#!/usr/bin/env bash
-set -e
-"$VW_TEST_REAL_TAR" "$@"
-case "$VW_TEST_FAIL" in
-  tar) exit 1 ;;
-  term) kill -TERM "$PPID" ;;
-  interrupt) kill -INT "$PPID" ;;
-esac
-TAR
 VW_TEST_REAL_PYTHON="$(command -v python || command -v python3)"
 export VW_TEST_REAL_PYTHON
 cat > "$TMP/bin/python3" <<'PYTHON'
 #!/usr/bin/env bash
-exec "$VW_TEST_REAL_PYTHON" "$@"
+if [[ "$1" == */vw-archive-check.py ]]; then
+  "$VW_TEST_REAL_PYTHON" "$@" || exit $?
+  case "$VW_TEST_FAIL" in
+    tar) exit 1 ;;
+    term) kill -TERM "$PPID" ;;
+    interrupt) kill -INT "$PPID" ;;
+  esac
+else
+  exec "$VW_TEST_REAL_PYTHON" "$@"
+fi
 PYTHON
-VW_TEST_REAL_TAR="$(command -v tar)"
-export VW_TEST_REAL_TAR PYTHONUTF8=1
+VW_TEST_AGE_CALLS="$TMP/age-calls"
+export VW_TEST_AGE_CALLS PYTHONUTF8=1
 chmod +x "$TMP/bin/"*
 export PATH="$TMP/bin:$PATH"
 sigint_ignored() {
@@ -47,9 +47,11 @@ for scenario in tar sqlite term interrupt success; do
   if [[ "$scenario" == term || "$scenario" == interrupt ]] && [[ "$(uname -s)" != Linux ]]; then continue; fi
   if [[ "$scenario" == interrupt ]] && sigint_ignored; then echo 'SKIP: SIGINT is ignored in this (background) shell'; continue; fi
   result=0
+  : > "$VW_TEST_AGE_CALLS"
   VW_TEST_FAIL="$scenario" VW_MIN_FREE_MB=0 VW_ALLOW_UNSIGNED=1 bash "$ROOT/scripts/vw-restore-prepare.sh" "$TMP/$archive_name" "$TMP/identity" "$TMP/$scenario" > "$TMP/log" 2>&1 || result=$?
   if [[ "$scenario" == success ]]; then
     [[ "$result" == 0 && -f "$TMP/$scenario/data/db.sqlite3" ]] || { cat "$TMP/log"; exit 1; }
+    [[ $(wc -l < "$VW_TEST_AGE_CALLS") == 1 ]]
   else
     [[ "$result" != 0 && ! -e "$TMP/$scenario" ]] || { cat "$TMP/log"; exit 1; }
     if [[ "$scenario" == term ]]; then [[ "$result" == 143 ]]; fi
