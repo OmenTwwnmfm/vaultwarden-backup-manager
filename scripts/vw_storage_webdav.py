@@ -10,7 +10,7 @@ import tempfile
 import time
 import urllib.parse
 from vw_storage_integrity import checksum_value, file_digest, verify_local
-from vw_storage_layout import archive_leaf, archive_name_for_local_path, group_name, local_keep_paths, member_leaf, members_for, regular_file, remote_group_path, remote_keep_names, remote_members_for, resolve_remote_archive, resolve_remote_group
+from vw_storage_layout import archive_leaf, archive_name_for_local_path, group_name, local_keep_paths, member_leaf, members_for, regular_file, remote_group_path, remote_keep_names, remote_members_for, remote_name_valid, resolve_remote_archive, resolve_remote_group
 from vw_storage_retention import prune_local, queued
 from vw_storage_signing import check_payload_signature, trusted_file
 from vw_storage_transport import WebDAVTransport, response_properties
@@ -154,10 +154,11 @@ class WebDAV(WebDAVTransport):
         archive = Path(archive)
         verify_local(archive)
         self.ensure_directory()
-        self.cleanup_uploads()
+        snapshot = self.member_snapshot()
+        self.cleanup_uploads(snapshot)
         members = members_for(archive.name)
         remote_prefix = group_name(archive.name) + "/"
-        existing_names = self.list_members()
+        existing_names = {name for name in snapshot if remote_name_valid(name)}
         if any(member in existing_names for member in members):
             if any(remote_prefix + member in existing_names for member in members):
                 raise ValueError("远端同名备份存在两种布局，拒绝不明确的补传")
@@ -186,15 +187,16 @@ class WebDAV(WebDAVTransport):
                     raise ValueError("备份组包含非普通文件")
                 expected = file_digest(path)
                 remote_name = remote_prefix + name
-                try:
-                    existing = self.remote_digest(remote_name)
-                except WebDAVStatusError as error:
-                    if error.status != 404:
-                        raise
-                else:
-                    if existing != expected:
-                        raise ValueError("远端存在同名不同内容文件，上传已停止")
-                    continue
+                if remote_name in existing_names:
+                    try:
+                        existing = self.remote_digest(remote_name)
+                    except WebDAVStatusError as error:
+                        if error.status != 404:
+                            raise
+                    else:
+                        if existing != expected:
+                            raise ValueError("远端存在同名不同内容文件，上传已停止")
+                        continue
                 pending.append((path, remote_name, expected))
         for path, remote_name, expected in pending:
             self.upload_file_as(path, remote_name, expected)
@@ -206,10 +208,7 @@ class WebDAV(WebDAVTransport):
             raise ValueError("该 WebDAV 备份组受 .keep 保护")
         for member in remote_members_for(remote_name):
             try:
-                connection, response = self.request("DELETE", member)
-                connection.close()
-                if response.status not in (200, 204):
-                    raise WebDAVStatusError("DELETE", response.status)
+                self.small_request("DELETE", member, limit=None, statuses=(200, 204))
             except WebDAVStatusError as error:
                 if error.status != 404:
                     raise

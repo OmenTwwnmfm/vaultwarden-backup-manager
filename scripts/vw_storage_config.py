@@ -30,9 +30,9 @@ def configure_webdav(path):
     if len(fields) != 4 or fields[-1] != "":
         raise ValueError("配置输入格式无效")
     config = dict(zip(("url", "username", "secret"), fields[:3]))
-    client = WebDAV(config)
-    client.ensure_directory()
-    client.list_archives()
+    with WebDAV(config) as client:
+        client.ensure_directory()
+        client.list_archives()
     path = Path(path)
     if path.is_symlink():
         raise ValueError("WebDAV 配置不能是符号链接")

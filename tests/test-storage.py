@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 import py_compile
 import shutil
+import socket
 import stat
 import subprocess
 import sys
@@ -1009,7 +1010,7 @@ class WebDAVTests(unittest.TestCase):
         self.temporary = tempfile.TemporaryDirectory()
         self.directory = Path(self.temporary.name)
         self.archive = make_pair(self.directory)
-        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), DAVHandler)
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), getattr(self, "handler", DAVHandler))
         self.server.files = {}
         self.server.collections = set()
         self.server.requests = []
@@ -1020,6 +1021,9 @@ class WebDAVTests(unittest.TestCase):
         self.server.redirect = False
         self.server.omit_content_length = False
         self.server.invalid_content_length = False
+        self.server.connection_count = 0
+        self.server.trace = []
+        self.server.failures = {}
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
         self.config = {"url": f"http://127.0.0.1:{self.server.server_port}/%E5%A4%87%E4%BB%BD%20files/", "username": "user", "secret": "secret-value"}
@@ -1027,6 +1031,7 @@ class WebDAVTests(unittest.TestCase):
         self.client.path = urllib.parse.quote(self.server.base, safe="/")
 
     def tearDown(self):
+        self.client.close()
         self.server.shutdown()
         self.server.server_close()
         self.thread.join()
@@ -1684,6 +1689,222 @@ class WebDAVTests(unittest.TestCase):
         self.prune_groups()
         self.assertEqual(self.server.files, before)
         self.assertTrue((self.directory / expired).exists())
+
+
+class PersistentDAVHandler(DAVHandler):
+    protocol_version = "HTTP/1.1"
+    disable_nagle_algorithm = True
+
+    def setup(self):
+        super().setup()
+        self.server.connection_count += 1
+
+    def parse_request(self):
+        result = super().parse_request()
+        if result:
+            self.server.trace.append((self.command, urllib.parse.unquote(self.path)))
+        return result
+
+    def send_response(self, code, message=None):
+        self.sent_length = False
+        super().send_response(code, message)
+
+    def send_header(self, keyword, value):
+        if keyword.lower() == "content-length":
+            self.sent_length = True
+        super().send_header(keyword, value)
+
+    def end_headers(self):
+        if not self.sent_length:
+            self.send_header("Content-Length", "0")
+        if getattr(self.server, "force_close", False):
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        super().end_headers()
+
+    def disconnect(self, *_):
+        self.close_connection = True
+        self.connection.shutdown(socket.SHUT_WR)
+
+    def dispatch(self, method):
+        failures = self.server.failures.get(method, [])
+        failure = failures.pop(0) if failures else None
+        original = getattr(super(), "do_" + method)
+        if isinstance(failure, int):
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.send_error(failure)
+        elif failure == "before_commit":
+            self.rfile.read(int(self.headers.get("Content-Length", "0")))
+            self.disconnect()
+        elif failure == "after_commit":
+            with patch.object(self, "send_content", side_effect=self.disconnect):
+                original()
+        elif failure == "truncated":
+            name = urllib.parse.unquote(self.path).removeprefix(self.server.base)
+            content = self.server.files[name]
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            self.wfile.write(content[:len(content) // 2])
+            self.wfile.flush()
+            self.disconnect()
+        else:
+            original()
+
+    def do_GET(self):
+        self.dispatch("GET")
+
+    def do_PROPFIND(self):
+        self.dispatch("PROPFIND")
+
+    def do_PUT(self):
+        self.dispatch("PUT")
+
+    def do_MOVE(self):
+        self.dispatch("MOVE")
+
+    def do_MKCOL(self):
+        self.dispatch("MKCOL")
+
+
+class WebDAVPersistentTests(unittest.TestCase):
+    handler = PersistentDAVHandler
+    setUp = WebDAVTests.setUp
+    tearDown = WebDAVTests.tearDown
+
+    def test_upload_reuses_connection_snapshot_and_both_actual_reads(self):
+        group = storage_layout.group_name(NAME)
+        self.server.collections.add("vw-20200101-000000/")
+        self.client.upload(self.archive)
+        self.assertEqual(self.server.connection_count, 1)
+        listings = [path for method, path in self.server.trace if method == "PROPFIND"]
+        self.assertEqual(listings, [self.server.base, self.server.base, self.server.base + "vw-20200101-000000/"])
+        for member in (NAME, NAME + ".sha256"):
+            final_path = self.server.base + group + "/" + member
+            reads = [path for method, path in self.server.trace if method == "GET"
+                     and (path == final_path or path.startswith(final_path + ".upload-"))]
+            self.assertEqual(len(reads), 2)
+            self.assertEqual(reads[-1], final_path)
+            self.assertIn(".upload-", reads[0])
+        self.client.upload(self.archive)
+        self.assertEqual(sum(method == "PUT" for method, _ in self.server.trace), 2)
+        self.assertEqual(self.server.connection_count, 2)
+        result = self.client.download(NAME, self.directory / "persistent-download")
+        self.assertEqual(result.read_bytes(), PAYLOAD)
+        self.client.delete_remote(NAME)
+        self.assertFalse(self.server.files)
+        self.client.close()
+        self.client.close()
+        self.assertIsNone(self.client._connection)
+
+    def test_transient_reads_retry_three_times_without_nested_requests(self):
+        self.server.files[NAME] = PAYLOAD
+        for method in ("GET", "PROPFIND"):
+            for status in (500, 502, 503, 504):
+                with self.subTest(method=method, status=status):
+                    self.server.trace.clear()
+                    self.server.failures[method] = [status, status]
+                    operation = self.client.list_members if method == "PROPFIND" else lambda: self.client.remote_digest(NAME)
+                    with patch.object(storage_transport.time, "sleep") as sleep:
+                        operation()
+                    self.assertEqual(sum(command == method for command, _ in self.server.trace), 3)
+                    self.assertEqual([call.args for call in sleep.call_args_list], [(1,), (2,)])
+                    self.server.trace.clear()
+                    self.server.failures[method] = [status] * 4
+                    with patch.object(storage_transport.time, "sleep"), self.assertRaises(storage_types.WebDAVStatusError):
+                        operation()
+                    self.assertEqual(sum(command == method for command, _ in self.server.trace), 3)
+                    self.server.failures.clear()
+
+    def test_directory_creation_reconciles_connection_loss_and_bounds_retries(self):
+        for failure in ("before_commit", "after_commit"):
+            with self.subTest(failure=failure):
+                self.server.collections.clear()
+                self.server.trace.clear()
+                self.server.failures["MKCOL"] = [failure]
+                with patch.object(storage_transport.time, "sleep"):
+                    self.client.create_directory("vw-20200101-000000/")
+                self.assertIn("vw-20200101-000000/", self.server.collections)
+                expected = 2 if failure == "before_commit" else 1
+                self.assertEqual(sum(method == "MKCOL" for method, _ in self.server.trace), expected)
+        self.server.collections.clear()
+        self.server.trace.clear()
+        self.server.failures["MKCOL"] = ["before_commit"] * 4
+        with patch.object(storage_transport.time, "sleep"), self.assertRaises(ConnectionError):
+            self.client.create_directory("vw-20200101-000000/")
+        self.assertEqual(sum(method == "MKCOL" for method, _ in self.server.trace), 3)
+
+    def test_truncated_hash_and_download_restart_from_the_first_byte(self):
+        self.server.files[NAME] = PAYLOAD
+        expected = hashlib.sha256(PAYLOAD).hexdigest()
+        self.server.failures["GET"] = ["truncated"]
+        with patch.object(storage_transport.time, "sleep"):
+            self.assertEqual(self.client.remote_digest(NAME), expected)
+        target = self.directory / "downloaded.age"
+        self.server.failures["GET"] = ["truncated"]
+        with patch.object(storage_transport.time, "sleep"):
+            self.client.download_file(NAME, target, expected, 0)
+        self.assertEqual(target.read_bytes(), PAYLOAD)
+        target.unlink()
+        self.server.trace.clear()
+        self.server.failures["GET"] = ["truncated"] * 4
+        with patch.object(storage_transport.time, "sleep"), self.assertRaises(http.client.IncompleteRead):
+            self.client.download_file(NAME, target, expected, 0)
+        self.assertFalse(target.exists())
+        self.assertEqual(sum(method == "GET" for method, _ in self.server.trace), 3)
+
+    def test_unknown_put_preserves_temp_and_rewinds_the_complete_source(self):
+        self.server.failures["PUT"] = ["after_commit"]
+        with patch.object(storage_transport.time, "sleep"):
+            self.client.upload(self.archive)
+        group = storage_layout.group_name(NAME) + "/"
+        self.assertEqual(self.server.files[group + NAME], PAYLOAD)
+        unknown = [name for name in self.server.files if ".upload-" in name]
+        self.assertEqual(len(unknown), 1)
+        self.assertEqual(self.server.files[unknown[0]], PAYLOAD)
+        attempts = [path for method, path in self.server.trace if method == "PUT" and NAME + ".upload-" in path]
+        self.assertEqual(len(attempts), 2)
+        self.assertNotEqual(attempts[0], attempts[1])
+
+    def test_put_server_errors_are_bounded_and_never_delete_unknown_temps(self):
+        self.server.failures["PUT"] = [503] * 4
+        with patch.object(storage_transport.time, "sleep"), self.assertRaises(storage_types.WebDAVStatusError):
+            self.client.upload_bytes(NAME + ".keep", b"keep")
+        self.assertEqual(sum(method == "PUT" for method, _ in self.server.trace), 3)
+        self.assertFalse(any(method == "DELETE" for method, _ in self.server.trace))
+
+    def test_move_response_loss_reconciles_actual_final_bytes(self):
+        for failure in ("before_commit", "after_commit"):
+            with self.subTest(failure=failure):
+                self.server.files.clear()
+                self.server.trace.clear()
+                self.server.failures["MOVE"] = [failure]
+                with patch.object(storage_transport.time, "sleep"):
+                    self.client.upload_bytes(NAME + ".keep", b"keep")
+                self.assertEqual(self.server.files, {NAME + ".keep": b"keep"})
+                self.assertEqual(sum(method == "MOVE" for method, _ in self.server.trace), 2 if failure == "before_commit" else 1)
+
+    def test_move_collision_reads_final_once_and_preserves_conflicting_bytes(self):
+        marker = NAME + ".keep"
+        self.server.files[marker] = b"keep"
+        self.client.upload_bytes(marker, b"keep")
+        self.assertEqual(sum(method == "GET" and path == self.server.base + marker for method, path in self.server.trace), 1)
+        with self.assertRaises(storage_types.WebDAVStatusError):
+            self.client.upload_bytes(marker, b"changed")
+        self.assertEqual(self.server.files, {marker: b"keep"})
+
+    def test_unread_body_and_connection_close_force_safe_reconnection(self):
+        self.server.files[NAME] = PAYLOAD
+        with self.assertRaisesRegex(ValueError, "超过大小限制"):
+            self.client.small_request("GET", NAME, limit=1)
+        self.assertEqual(self.client.remote_digest(NAME), hashlib.sha256(PAYLOAD).hexdigest())
+        self.assertEqual(self.server.connection_count, 2)
+        self.server.force_close = True
+        self.client.close()
+        before = self.server.connection_count
+        self.client.remote_digest(NAME)
+        self.client.remote_digest(NAME)
+        self.assertEqual(self.server.connection_count - before, 2)
 
 
 if __name__ == "__main__":

@@ -127,7 +127,7 @@ def main():
                     raise ValueError("Git 副本必须指定已核验的提交")
                 replica_check = resources.enter_context(GitReplica(repo, commit))
             elif args.webdav:
-                remote = WebDAV(load_webdav_config(args.config))
+                remote = resources.enter_context(WebDAV(load_webdav_config(args.config)))
                 remote_names = remote.list_members()
                 replica_check = lambda path: remote.matching_replica(path, remote_names)
             removed = prune_local(args.directory, args.retention_days, replica=replica_check, pending=args.pending)
@@ -158,27 +158,27 @@ def main():
         configure_webdav(args.config)
         print("WebDAV 目录读取测试通过，配置已保存")
     else:
-        client = WebDAV(load_webdav_config(args.config))
-        if args.command == "location":
-            print(client.backup_url())
-        elif args.command == "list":
-            for name in client.list_archives(manifests=args.manifests):
-                print(name)
-        elif args.command == "list-details":
-            for row in client.list_details():
-                print("\t".join(map(str, row)))
-        elif args.command == "upload":
-            client.upload(Path(args.archive))
-            print("WebDAV 上传与远端回读 SHA256 核验通过")
-        elif args.command == "remote-delete":
-            client.delete_remote(args.name)
-            print("WebDAV 备份组已删除")
-        elif args.command == "remote-keep":
-            client.set_keep(args.name, args.action == "protect")
-            print("WebDAV 备份组已永久保留" if args.action == "protect" else "WebDAV 备份组已取消永久保留")
-        elif args.command == "prune-webdav":
-            client.prune(args.directory, args.days, args.minimum, args.pending, local_days=args.local_days, signing_directory=args.signing_dir)
-        elif args.command == "download":
-            print(client.download(args.name, args.directory, args.min_free_mb))
-        elif args.command == "download-manifest":
-            print(client.download_manifest(args.archive, args.directory))
+        with WebDAV(load_webdav_config(args.config)) as client:
+            if args.command == "location":
+                print(client.backup_url())
+            elif args.command == "list":
+                for name in client.list_archives(manifests=args.manifests):
+                    print(name)
+            elif args.command == "list-details":
+                for row in client.list_details():
+                    print("\t".join(map(str, row)))
+            elif args.command == "upload":
+                client.upload(Path(args.archive))
+                print("WebDAV 上传与远端回读 SHA256 核验通过")
+            elif args.command == "remote-delete":
+                client.delete_remote(args.name)
+                print("WebDAV 备份组已删除")
+            elif args.command == "remote-keep":
+                client.set_keep(args.name, args.action == "protect")
+                print("WebDAV 备份组已永久保留" if args.action == "protect" else "WebDAV 备份组已取消永久保留")
+            elif args.command == "prune-webdav":
+                client.prune(args.directory, args.days, args.minimum, args.pending, local_days=args.local_days, signing_directory=args.signing_dir)
+            elif args.command == "download":
+                print(client.download(args.name, args.directory, args.min_free_mb))
+            elif args.command == "download-manifest":
+                print(client.download_manifest(args.archive, args.directory))
